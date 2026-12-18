@@ -127,7 +127,7 @@ export abstract class Session<T> {
   private writeEvent = 0;
   private writeSequence = 0;
   /** Words that have no place in the document any more and couldn't be kept as a version yet: nothing is sent until they are. */
-  private keeping: { version: number; text: string }[] = [];
+  private keeping: { version?: number; text: string }[] = [];
   private keepingNow = false;
   private queued = false;
   private running: Promise<void> | undefined;
@@ -194,8 +194,9 @@ export abstract class Session<T> {
     // shown again while it was leaving: it stays
     if (this.ended || !this.here || !this.parked) return;
     // words that couldn't be sent keep the window in the document until they are (after())
-    if (this.pending || this.held) return; // still need to hear when a failed write succeeds
-    const before = this.writeEvent;
+    if (this.pending || this.held || this.restarting) return; // still need to hear when a failed write succeeds
+    const before = this.writeEvent,
+      { epoch, version } = this.live;
     try {
       const reply = await this.ask("leave", {
         window: this.window,
@@ -203,6 +204,7 @@ export abstract class Session<T> {
         session: this.session,
         flush: !this.sealed && this.live.version !== this.live.written,
       });
+      if (this.live.epoch !== epoch) return;
       if (reply.status === 200 && reply.body?.saved === false) {
         // A failed flush leaves the window subscribed to the writer's retry.
         if (before === this.writeEvent) this.held = typeof reply.body.why === "string" ? reply.body.why : "held";
@@ -211,7 +213,7 @@ export abstract class Session<T> {
       }
       this.here = false;
       if (reply.status === 200 && reply.body?.saved === true && before === this.writeEvent)
-        this.set({ written: this.live.version });
+        this.set({ written: version });
     } catch {
       // The server lets the window go when the stream closes. A lost reply is not proof of a write.
       this.here = false;
@@ -262,7 +264,8 @@ export abstract class Session<T> {
     if (this.ended || this.closing) return;
     if (!this.connected()) return this.away();
     // a document that no longer shows is joined again only for the words that wait in it
-    if (this.parked && !this.pending && !this.held) return this.set({ closed: false });
+    if (this.parked && !this.pending && !this.held && this.live.version === this.live.written)
+      return this.set({ closed: false });
     void this.settle();
     this.set({ closed: false });
     void this.keepAgain();
@@ -378,7 +381,9 @@ export abstract class Session<T> {
         if (!closing && !this.ended) {
           // a document that no longer shows isn't joined again just to leave it
           if (!this.joined && !this.parked) await this.settle();
-          await Promise.race([this.pump(), this.wait(this.slowMs)]);
+          this.parked = true;
+          await this.leave();
+          if (this.pending || this.held || this.restarting || this.live.version > this.live.written) return;
         }
         this.ended = true;
         if (!this.here) return;
@@ -388,7 +393,9 @@ export abstract class Session<T> {
           /* nothing answers: the server lets the window go when its stream closes */
         }
         this.here = false;
-      })();
+      })().finally(() => {
+        if (!this.ended) this.closing = undefined;
+      });
     return this.closing;
   }
 
@@ -442,7 +449,7 @@ export abstract class Session<T> {
     this.session = b.session;
     this.writeSequence = b.sequence ?? 0;
     if (first || reopened) {
-      this.snapshot(b, previous, b.receipt);
+      this.snapshot(b, previous, b.receipt, reopened);
     } else if (b.epoch !== live.epoch || b.version < live.version) {
       if (!(await this.restart(b))) return;
     } else if (b.version > live.version) {
@@ -539,13 +546,21 @@ export abstract class Session<T> {
 
   /** After a restart or a truncated log, only a receipt can identify a batch in a changed document.
    *  Keep an uncertain prefix in Versions and rebase just the later typing on the server's document. */
-  private snapshot(theirs: Theirs, previous?: string, receipt?: Receipt) {
+  private snapshot(theirs: Theirs, previous?: string, receipt?: Receipt, reopened = false) {
     const sent = this.sending,
       live = this.live;
     this.sending = undefined;
-    const version = previous === this.session ? live.version : 0,
-      replay = () =>
-        this.rebased(version, this.resync(theirs, undefined, previous !== undefined && previous !== this.session));
+    // An ACK (including a receipt) advances the base, not the file. Compare the
+    // confirmed prefix so a matching file still gets just the unsent tail.
+    // Positions from a previous session cannot order a recovery in this one.
+    if (reopened) for (const draft of this.keeping) delete draft.version;
+    const version = reopened ? undefined : live.version,
+      replay = (acknowledged = false) => {
+        const got = this.resync(theirs, undefined, reopened);
+        if (reopened && (live.version > live.written || acknowledged) && this.prefix(0) !== theirs.text)
+          got.lost = this.text;
+        this.rebased(version, got);
+      };
     if (!sent || live.unconfirmed[0] !== sent.first) return replay();
 
     const accepted =
@@ -560,11 +575,12 @@ export abstract class Session<T> {
       if (prefix !== theirs.text) {
         if (this.prefix(0) === theirs.text) return replay();
         const got = this.resync(theirs, sent.count);
-        return this.rebased(0, { tr: got.tr, lost: got.lost ?? prefix });
+        const draft = reopened && live.version > live.written ? this.text : prefix;
+        return this.rebased(undefined, { tr: got.tr, lost: got.lost ?? draft });
       }
     }
     this.set({ ack: sent.count, version: live.version });
-    replay();
+    replay(true);
   }
 
   /** The server's document is another one than this window's (the file changed on disk, the server started again): what
@@ -586,7 +602,10 @@ export abstract class Session<T> {
       return true;
     }
     const text = this.text;
-    if (await this.keep(0, text)) {
+    const session = this.session,
+      recovered = await this.keep(undefined, text);
+    if (session !== this.session || this.ended) return false;
+    if (recovered) {
       // Only the prefix existed in the version just kept. Later typing is based on that version.
       // A steps reply may also have acknowledged part of that prefix during the wait.
       const last = live.unconfirmed[live.unconfirmed.length - 1],
@@ -594,7 +613,7 @@ export abstract class Session<T> {
       if (this.live.unconfirmed.length === kept) this.put(this.whole(theirs));
       else {
         const got = this.resync(theirs, kept);
-        this.rebased(0, got);
+        this.rebased(undefined, got);
       }
       return true;
     }
@@ -602,7 +621,7 @@ export abstract class Session<T> {
     // another try when some have no place there
     const got = this.resync(theirs);
     if (got.lost !== null) {
-      this.hold(0, got.lost);
+      this.hold(got.lost);
       return false;
     }
     this.put(got.tr);
@@ -612,7 +631,7 @@ export abstract class Session<T> {
   // ── words that have no place in the document any more ──
 
   /** Kept as a version of their own, before the change that took their place. */
-  private async keep(version: number, text: string): Promise<boolean> {
+  private async keep(version: number | undefined, text: string): Promise<boolean> {
     try {
       const r = await this.ask("keep", { window: this.window, path: this.path, session: this.session, version, text });
       return r.status === 200 && r.body?.kept === true;
@@ -621,13 +640,13 @@ export abstract class Session<T> {
     }
   }
   /** Register the recovery before the transaction can announce Saved or let a parked window leave. */
-  private rebased(version: number, got: Rebased<T>) {
+  private rebased(version: number | undefined, got: Rebased<T>) {
     if (got.lost !== null) this.keeping.push({ version, text: got.lost });
     this.put(got.tr);
     if (got.lost !== null) void this.keepAgain();
   }
-  private hold(version: number, text: string) {
-    this.keeping.push({ version, text });
+  private hold(text: string) {
+    this.keeping.push({ text });
     this.after();
     this.later(() => void this.keepAgain(), this.keepMs);
   }
