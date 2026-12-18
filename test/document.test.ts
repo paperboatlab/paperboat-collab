@@ -1,0 +1,240 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { setImmediate as turn } from "node:timers/promises";
+import { history, undo } from "@codemirror/commands";
+import { ChangeSet } from "@codemirror/state";
+import { OrderedSession, type Batch } from "@paperboatlab/collab/core";
+import { canvas, undo as undoCanvas, mapSelection as selected } from "@paperboatlab/collab/canvas";
+import { code, mapSelection } from "@paperboatlab/collab/code";
+import { compose, DocumentSession, type Ask } from "@paperboatlab/collab/session";
+
+const source = code(history());
+const adapter = compose({ source, diagram: canvas });
+const text = "\ufeffab\r\ncd\r\n";
+const graph = JSON.stringify({
+  nodes: [
+    { id: "a", x: 0, y: 0, name: "A" },
+    { id: "b", x: 0, y: 2, name: "B" },
+  ],
+  edges: [],
+});
+const initial = JSON.stringify({ source: text, diagram: graph });
+const target = { workspace: "workspace", document: "design" };
+
+class Host {
+  order = new OrderedSession<unknown>({ ...target, session: "first", allowed: () => true });
+  state = adapter.read(initial);
+  disk = initial;
+  blocked = false;
+  lose = "";
+  offline = new Set<string>();
+  recovery: string[] = [];
+  receivers = new Map<string, (event: Record<string, unknown>) => void>();
+  jobs: (() => void)[] = [];
+  broadcast(type: string, fields: Record<string, unknown>, except?: string) {
+    const event = {
+      type,
+      path: target.document,
+      session: this.order.id,
+      epoch: this.order.epoch,
+      version: this.order.version,
+      ...fields,
+    };
+    for (const [id, receive] of this.receivers)
+      if (id !== except && !this.offline.has(id)) {
+        receive(event);
+        receive(event);
+      }
+  }
+  client(id: string) {
+    const scope = { ...target, actor: id, window: id };
+    const ask: Ask = async (route, body) => {
+      if (this.offline.has(id)) throw new Error("offline");
+      const reply = (status: number, body: Record<string, unknown>) => ({ status, body });
+      const { id: session, epoch, version } = this.order;
+      if (route === "join")
+        return reply(200, {
+          session,
+          epoch,
+          version,
+          text: adapter.write(this.state),
+          saved: this.disk === adapter.write(this.state),
+          receipt: this.order.receipt(scope),
+        });
+      if (route === "keep") {
+        this.recovery.push(String(body.text));
+        return reply(200, { kept: true });
+      }
+      if (route === "save") {
+        if (this.blocked) {
+          this.broadcast("live-held", { why: "full" });
+          return reply(200, { saved: false, why: "full" });
+        }
+        this.disk = adapter.write(this.state);
+        this.broadcast("live-saved", {});
+        return reply(200, { saved: true });
+      }
+      if (route !== "steps") return reply(200, {});
+      const request = JSON.parse(JSON.stringify(body)) as Batch<unknown>;
+      const result = this.order.submit(scope, request, (steps) => {
+        let next = this.state;
+        for (const value of steps) next = adapter.apply(next, adapter.decode(value), "peer");
+        this.state = next;
+        return true;
+      });
+      if (result.kind === "behind") return reply(409, result);
+      assert.ok(result.kind === "accepted");
+      this.broadcast("live-steps", { from: result.from, steps: request.steps, by: id }, id);
+      if (id === this.lose) {
+        this.lose = "";
+        this.offline.add(id);
+        throw new Error("answer lost");
+      }
+      return reply(200, { version: result.version });
+    };
+    const client = new DocumentSession(
+      {
+        window: id,
+        path: target.document,
+        text: this.disk,
+        ask,
+        connected: () => !this.offline.has(id),
+        later: (f) => this.jobs.push(f),
+      },
+      adapter,
+    );
+    this.receivers.set(id, (e) => client.event(e));
+    client.start();
+    return client;
+  }
+  async drain() {
+    for (let i = 0; i < 10; i++) {
+      await turn();
+      if (!this.jobs.length) return;
+      for (const f of this.jobs.splice(0)) f();
+    }
+    assert.fail("requests did not settle");
+  }
+}
+
+test("two windows compose code + canvas operations, keep independent changes and undo locally", async () => {
+  const host = new Host(),
+    a = host.client("a"),
+    b = host.client("b");
+  await host.drain();
+  a.edit({
+    part: "source",
+    change: a.state.source.editor.update({ changes: { from: 1, insert: "A" }, selection: { anchor: 2 } }),
+  });
+  a.edit({ part: "diagram", change: { op: { kind: "move", id: "a", dx: 7, dy: 3 } } });
+  b.edit({
+    part: "source",
+    change: b.state.source.editor.update({ changes: { from: 1, insert: "B" }, selection: { anchor: 2 } }),
+  });
+  b.edit({ part: "diagram", change: { op: { kind: "rename", id: "a", name: "peer" } } });
+  await host.drain();
+  assert.equal(a.version, 4);
+  assert.equal(b.version, 4);
+  assert.equal(source.write(a.state.source), "\ufeffaABb\r\ncd\r\n");
+  assert.equal(b.state.source.editor.selection.main.head, 3);
+  assert.equal(a.text, b.text);
+  assert.equal(a.text, adapter.write(host.state));
+  assert.deepEqual(b.state.diagram.nodes.get("a"), { id: "a", x: 7, y: 3, name: "peer" });
+  host.blocked = true;
+  assert.deepEqual(await a.save(), { saved: false, why: "full" });
+  assert.equal(host.disk, initial);
+  assert.equal(b.status().head, "not saved");
+  host.blocked = false;
+  assert.deepEqual(await b.save(), { saved: true });
+  assert.equal(a.status().head, "saved");
+  assert.equal(host.disk, a.text);
+  assert.ok(undo({ state: a.state.source.editor, dispatch: (tr) => a.edit({ part: "source", change: tr }) }));
+  const back = undoCanvas(a.state.diagram);
+  assert.ok(back);
+  a.edit({ part: "diagram", change: back });
+  await host.drain();
+  await a.save();
+  assert.equal(source.write(b.state.source), "\ufeffaBb\r\ncd\r\n");
+  assert.deepEqual(a.state.diagram.nodes.get("a"), { id: "a", x: 0, y: 0, name: "peer" });
+  assert.equal(b.text, a.text);
+  assert.equal(a.text, host.disk);
+  assert.deepEqual(host.recovery, []);
+});
+
+test("lost acknowledgment, offline typing, restart and late events leave intentional repeats intact", async () => {
+  const host = new Host(),
+    a = host.client("a"),
+    b = host.client("b");
+  await host.drain();
+  const insert = () =>
+    a.edit({ part: "source", change: a.state.source.editor.update({ changes: { from: 0, insert: "!" } }) });
+  host.lose = "a";
+  insert();
+  await host.drain();
+  insert();
+  assert.equal(a.status().head, "not sent");
+  b.edit({ part: "diagram", change: { op: { kind: "move", id: "a", dx: 5, dy: 4 } } });
+  await host.drain();
+  host.offline.clear();
+  a.again();
+  await host.drain();
+  await a.save();
+  assert.equal(a.text, host.disk);
+  assert.equal(a.text, b.text);
+  assert.equal(source.write(b.state.source), "\ufeff!!ab\r\ncd\r\n");
+  a.away();
+  insert();
+  host.order = new OrderedSession({ ...target, session: "second", allowed: () => true });
+  host.state = adapter.read(host.disk);
+  a.again();
+  b.again();
+  await host.drain();
+  await a.save();
+  assert.equal(a.text, b.text);
+  assert.equal(source.write(a.state.source), "\ufeff!!!ab\r\ncd\r\n");
+  for (const type of ["live-steps", "live-held", "live-resync", "live-gone"])
+    a.event({ type, path: target.document, session: "first", epoch: 2, from: 2, version: 2, steps: [], text: initial });
+  assert.equal(a.status().gone, false);
+  assert.equal(a.status().head, "saved");
+  assert.equal(a.text, host.disk);
+  assert.deepEqual(host.recovery, []);
+});
+
+test("a replacement without an operation log keeps the offline draft for recovery", async () => {
+  const host = new Host(),
+    a = host.client("a");
+  await host.drain();
+  a.away();
+  a.edit({ part: "diagram", change: { op: { kind: "rename", id: "a", name: "offline" } } });
+  const draft = a.text;
+  host.order = new OrderedSession({ ...target, session: "restart", allowed: () => true });
+  host.disk = JSON.stringify({ source: "external", diagram: graph });
+  host.state = adapter.read(host.disk);
+  a.again();
+  await host.drain();
+  assert.deepEqual(host.recovery, [draft]);
+  assert.equal(a.text, host.disk);
+  assert.equal(a.status().head, "saved");
+});
+
+test("deletion removes incident edges, wins over a concurrent connect and prunes selection", () => {
+  const state = canvas.read(graph),
+    connect = { op: { kind: "connect", id: "e", from: "a", to: "b" } } as const;
+  const remove = { op: { kind: "remove", id: "a" } } as const;
+  const connected = canvas.apply(state, connect, "local");
+  const deleted = canvas.apply(connected, remove, "peer");
+  const [mapped] = canvas.rebase(connect, remove);
+  const opposite = canvas.apply(canvas.apply(state, remove, "peer"), mapped, "local");
+  assert.equal(deleted.edges.size, 0);
+  assert.equal(canvas.write(opposite), canvas.write(deleted));
+  assert.deepEqual(selected(["a", "e", "b"], deleted), ["b"]);
+  assert.throws(() => canvas.decode({ kind: "move", id: "a", dx: Infinity, dy: 0 }));
+  assert.throws(() => adapter.decode({ part: "unknown", change: [] }));
+});
+
+test("code selections retain direction and files retain their last line", () => {
+  const insertion = ChangeSet.of({ from: 2, insert: "new" }, 6);
+  assert.deepEqual(mapSelection({ anchor: 5, head: 1 }, insertion), { anchor: 8, head: 1 });
+  assert.deepEqual(mapSelection({ anchor: 2, head: 2 }, insertion), { anchor: 5, head: 5 });
+  for (const input of ["a", "a\n", "\ufeffa\r\nb", "a\rb\r"]) assert.equal(source.write(source.read(input)), input);
+});

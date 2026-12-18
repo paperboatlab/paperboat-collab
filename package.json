@@ -1,0 +1,68 @@
+{
+  "name": "@paperboatlab/collab",
+  "version": "0.1.0",
+  "license": "GPL-3.0-only",
+  "description": "Shared live editing for Paperboat apps",
+  "repository": "github:paperboatlab/paperboat-collab",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "src"
+  ],
+  "exports": {
+    "./core": "./dist/core.js",
+    "./session": "./dist/session.js",
+    "./presence": "./dist/presence.js",
+    "./rich-text": "./dist/rich-text.js",
+    "./code": "./dist/code.js",
+    "./canvas": "./dist/canvas.js",
+    "./rich-text/server": "./dist/steps.js"
+  },
+  "scripts": {
+    "prepare": "npm run build",
+    "build": "tsc -p tsconfig.build.json",
+    "check": "biome check . && tsc --noEmit",
+    "test": "npm run build && node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.10",
+    "@types/node": "^22.19.0",
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/state": "^6.5.0",
+    "prosemirror-history": "^1.5.2",
+    "prosemirror-model": "^1.25.13",
+    "prosemirror-state": "^1.4.4",
+    "prosemirror-transform": "^1.12.7",
+    "typescript": "^7.0.2",
+    "prosemirror-view": "^1.44.0"
+  },
+  "peerDependencies": {
+    "@codemirror/state": "^6.5.0",
+    "prosemirror-history": "^1.5.2",
+    "prosemirror-model": "^1.25.13",
+    "prosemirror-state": "^1.4.4",
+    "prosemirror-transform": "^1.12.7",
+    "prosemirror-view": "^1.44.0"
+  },
+  "peerDependenciesMeta": {
+    "@codemirror/state": {
+      "optional": true
+    },
+    "prosemirror-history": {
+      "optional": true
+    },
+    "prosemirror-model": {
+      "optional": true
+    },
+    "prosemirror-state": {
+      "optional": true
+    },
+    "prosemirror-transform": {
+      "optional": true
+    },
+    "prosemirror-view": {
+      "optional": true
+    }
+  }
+}
