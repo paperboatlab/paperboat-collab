@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { OrderedSession, Receipts } from "@paperboatlab/collab/core";
-import { people } from "@paperboatlab/collab/presence";
+import { type Presence, people } from "@paperboatlab/collab/presence";
 
 const target = { workspace: "one", document: "plan" };
 const alice = { ...target, actor: "alice", window: "A" },
@@ -74,15 +74,145 @@ test("atomic batches, stale log recovery and receipts survive the last viewer le
 test("presence hides inaccessible paths before grouping windows", () => {
   const peer = { actor: "a", name: "A", online: false, lostAt: 10, documents: ["file", "hidden", "private"] };
   const viewer = { actor: "b", document: "file" };
+  const expected: Presence[] = [
+    { actor: "a", name: "A", state: "here", document: "file" },
+    { actor: "a", name: "A", state: "lost", since: 10 },
+  ];
   assert.deepEqual(
     people(
       viewer,
       [peer, { ...peer, online: true, documents: ["file"] }, { ...peer, actor: "b" }],
       (p) => p === "file",
     ),
+    expected,
+  );
+});
+
+test("presence keeps distinct actors with identical display names separate", () => {
+  const viewer = { actor: "viewer", document: "file" };
+  const visible = (doc: string, actor: string) =>
+    doc === "file" || doc === "other" || (doc === "scoped" && actor === "a1");
+
+  // Same document, viewer with the same name excluded
+  assert.deepEqual(
+    people(
+      viewer,
+      [
+        { actor: "viewer", name: "Alex", online: true, lostAt: 0, documents: ["file"] },
+        { actor: "a1", name: "Alex", online: true, lostAt: 0, documents: ["file"] },
+        { actor: "a2", name: "Alex", online: true, lostAt: 0, documents: ["file"] },
+      ],
+      visible,
+    ),
     [
-      { name: "A", state: "here", document: "file" },
-      { name: "A", state: "lost", since: 10 },
+      { actor: "a1", name: "Alex", state: "here", document: "file" },
+      { actor: "a2", name: "Alex", state: "here", document: "file" },
+    ],
+  );
+
+  // Different documents
+  assert.deepEqual(
+    people(
+      viewer,
+      [
+        { actor: "a1", name: "Alex", online: true, lostAt: 0, documents: ["file"] },
+        { actor: "a2", name: "Alex", online: true, lostAt: 0, documents: ["other"] },
+      ],
+      visible,
+    ),
+    [
+      { actor: "a1", name: "Alex", state: "here", document: "file" },
+      { actor: "a2", name: "Alex", state: "away", document: "other" },
+    ],
+  );
+
+  // Hidden documents collapse per actor without merging distinct actors, respecting per-actor visibility
+  assert.deepEqual(
+    people(
+      viewer,
+      [
+        { actor: "a1", name: "Alex", online: true, lostAt: 0, documents: ["hidden-1", "hidden-2", "scoped"] },
+        { actor: "a2", name: "Alex", online: true, lostAt: 0, documents: ["hidden-1", "scoped"] },
+      ],
+      visible,
+    ),
+    [
+      { actor: "a1", name: "Alex", state: "away" },
+      { actor: "a1", name: "Alex", state: "away", document: "scoped" },
+      { actor: "a2", name: "Alex", state: "away" },
+    ],
+  );
+
+  // Disconnect and reconnect stay scoped to each actor
+  assert.deepEqual(
+    people(
+      viewer,
+      [
+        { actor: "a1", name: "Alex", online: false, lostAt: 100, documents: ["file", "hidden"] },
+        { actor: "a2", name: "Alex", online: true, lostAt: 0, documents: ["file", "hidden"] },
+      ],
+      visible,
+    ),
+    [
+      { actor: "a1", name: "Alex", state: "lost", document: "file", since: 100 },
+      { actor: "a1", name: "Alex", state: "lost", since: 100 },
+      { actor: "a2", name: "Alex", state: "here", document: "file" },
+      { actor: "a2", name: "Alex", state: "away" },
+    ],
+  );
+
+  assert.deepEqual(
+    people(
+      viewer,
+      [
+        { actor: "a1", name: "Alex", online: true, lostAt: 0, documents: ["file"] },
+        { actor: "a2", name: "Alex", online: false, lostAt: 200, documents: ["file"] },
+      ],
+      visible,
+    ),
+    [
+      { actor: "a1", name: "Alex", state: "here", document: "file" },
+      { actor: "a2", name: "Alex", state: "lost", document: "file", since: 200 },
+    ],
+  );
+});
+
+test("presence merges multi-window sessions for the same actor and document", () => {
+  const viewer = { actor: "viewer", document: "file" };
+  const visible = (doc: string) => doc === "file" || doc === "other";
+
+  // Multiple lost windows merge using the latest lostAt
+  assert.deepEqual(
+    people(
+      viewer,
+      [
+        { actor: "a1", name: "Alex", online: false, lostAt: 10, documents: ["file", "hidden-1"] },
+        { actor: "a1", name: "Alex", online: false, lostAt: 25, documents: ["file", "hidden-2"] },
+        { actor: "a1", name: "Alex", online: false, lostAt: 15, documents: ["file", null] },
+      ],
+      visible,
+    ),
+    [
+      { actor: "a1", name: "Alex", state: "lost", document: "file", since: 25 },
+      { actor: "a1", name: "Alex", state: "lost", since: 25 },
+    ],
+  );
+
+  // Any online window makes the merged (actor, document) entry online and drops since
+  assert.deepEqual(
+    people(
+      viewer,
+      [
+        { actor: "a1", name: "Alex", online: false, lostAt: 30, documents: ["file", "other", "hidden-1"] },
+        { actor: "a1", name: "Alex", online: true, lostAt: 0, documents: ["file", "hidden-2"] },
+        { actor: "a1", name: "Alex", online: false, lostAt: 40, documents: ["other"] },
+      ],
+      visible,
+    ),
+    [
+      { actor: "a1", name: "Alex", state: "here", document: "file" },
+      { actor: "a1", name: "Alex", state: "lost", document: "other", since: 40 },
+      { actor: "a1", name: "Alex", state: "away" },
     ],
   );
 });
