@@ -86,7 +86,7 @@ export type LiveOptions = {
  *  in the other windows letter by letter all the same. */
 const DEBOUNCE_MS = 100;
 /** The server takes 5000 steps in one request at most; fewer at a time keeps an answer small. */
-const STEPS = 1000;
+export const STEPS = 1000;
 /** How often an initial join may fail before the document is saved without live editing. */
 const REFUSALS = 8;
 

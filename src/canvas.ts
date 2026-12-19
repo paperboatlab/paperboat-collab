@@ -1,12 +1,15 @@
 import type { Adapter } from "./document.js";
 
-export type Vertex = { id: string; x: number; y: number; name: string };
-export type Edge = { id: string; from: string; to: string };
+export type Vertex = { id: string; x: number; y: number; name: string; properties?: Readonly<Record<string, unknown>> };
+export type Edge = { id: string; from: string; to: string; properties?: Readonly<Record<string, unknown>> };
 export type CanvasOp =
   | ({ kind: "add"; edges?: Edge[] } & Vertex)
   | ({ kind: "connect" } & Edge)
+  | { kind: "disconnect"; id: string }
   | { kind: "move"; id: string; dx: number; dy: number }
   | { kind: "rename"; id: string; name: string }
+  | { kind: "set"; id: string; property: string; value: unknown }
+  | { kind: "unset"; id: string; property: string }
   | { kind: "remove"; id: string }
   | { kind: "skip"; id: string };
 export type CanvasEdit = { op: CanvasOp; undo?: true };
@@ -17,17 +20,54 @@ export type Canvas = {
   history: readonly CanvasOp[];
 };
 
+const ID_MAX = 128;
+const RESERVED = new Set(["__proto__", "prototype", "constructor", "id", "from", "to"]);
+
 function id(value: unknown): string {
-  if (typeof value !== "string" || !value.length) throw new TypeError("Expected stable object ID");
+  if (
+    typeof value !== "string" ||
+    !value.length ||
+    value.length > ID_MAX ||
+    [...value].some((char) => char.charCodeAt(0) < 32)
+  )
+    throw new TypeError("Expected stable object ID");
   return value;
 }
+function properties(value: unknown): Readonly<Record<string, unknown>> | undefined {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError("Invalid object properties");
+  const copy = JSON.parse(JSON.stringify(value)) as Record<string, unknown>;
+  for (const key of Object.keys(copy)) property(key);
+  return copy;
+}
+function property(value: unknown): string {
+  if (typeof value !== "string" || !value.length || value.length > ID_MAX || RESERVED.has(value))
+    throw new TypeError("Expected editable property name");
+  return value;
+}
+function jsonValue(value: unknown) {
+  const encoded = JSON.stringify(value);
+  if (encoded === undefined) throw new TypeError("Expected a JSON property value");
+  return JSON.parse(encoded) as unknown;
+}
 function edge(value: Edge): Edge {
-  return { id: id(value.id), from: id(value.from), to: id(value.to) };
+  return {
+    id: id(value.id),
+    from: id(value.from),
+    to: id(value.to),
+    ...(value.properties !== undefined && { properties: properties(value.properties) }),
+  };
 }
 function vertex(value: Vertex): Vertex {
   if (!Number.isFinite(value.x) || !Number.isFinite(value.y) || typeof value.name !== "string")
     throw new TypeError("Invalid vertex");
-  return { id: id(value.id), x: value.x, y: value.y, name: value.name };
+  return {
+    id: id(value.id),
+    x: value.x,
+    y: value.y,
+    name: value.name,
+    ...(value.properties !== undefined && { properties: properties(value.properties) }),
+  };
 }
 
 function decode(value: unknown): CanvasEdit {
@@ -38,9 +78,15 @@ function decode(value: unknown): CanvasEdit {
       return { op: { kind: "add", ...vertex(op), edges: op.edges?.map(edge) } };
     case "connect":
       return { op: { kind: "connect", ...edge(op) } };
+    case "disconnect":
+      return { op: { kind: "disconnect", id: key } };
     case "rename":
       if (typeof op.name === "string") return { op: { kind: "rename", id: key, name: op.name } };
       break;
+    case "set":
+      return { op: { kind: "set", id: key, property: property(op.property), value: jsonValue(op.value) } };
+    case "unset":
+      return { op: { kind: "unset", id: key, property: property(op.property) } };
     case "move":
       if (Number.isFinite(op.dx) && Number.isFinite(op.dy))
         return { op: { kind: "move", id: key, dx: op.dx, dy: op.dy } };
@@ -56,6 +102,19 @@ const incident = (e: Edge, key: string) => e.from === key || e.to === key;
 const ordered = <T extends { id: string }>(values: Iterable<T>) =>
   Array.from(values).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
+export type CanvasValidator = (
+  candidate: Canvas,
+  previous: Canvas,
+  edits: readonly CanvasEdit[],
+  origin: "local" | "peer",
+) => boolean;
+export class CanvasValidationError extends RangeError {
+  constructor() {
+    super("Canvas validation rejected the batch");
+    this.name = "CanvasValidationError";
+  }
+}
+
 export function mapSelection(ids: readonly string[], state: Pick<Canvas, "nodes" | "edges">) {
   return ids.filter((key) => state.nodes.has(key) || state.edges.has(key));
 }
@@ -68,23 +127,41 @@ export function undo(state: Canvas): CanvasEdit | null {
 
 // A peer can take ownership of a field or depend on a node we created.
 // Preserve independent inverses. Relative moves still commute.
+function field(op: CanvasOp): string | undefined {
+  if (op.kind === "rename") return "name";
+  if (op.kind === "set" || op.kind === "unset") return op.property;
+  return undefined;
+}
 function safe(inverse: CanvasOp, peer: CanvasOp) {
   if (peer.kind === "skip") return true;
   if (peer.kind === "connect" && inverse.kind === "remove" && incident(peer, inverse.id)) return false;
+  if (
+    peer.kind === "remove" &&
+    ((inverse.kind === "connect" && incident(inverse, peer.id)) ||
+      (inverse.kind === "add" && inverse.edges?.some((e) => incident(e, peer.id))))
+  )
+    return false;
   if (peer.id !== inverse.id) return true;
+  if (peer.kind === "disconnect" || peer.kind === "add" || peer.kind === "connect") return false;
+  if (
+    (inverse.kind === "move" && ["x", "y"].includes(field(peer) ?? "")) ||
+    (peer.kind === "move" && ["x", "y"].includes(field(inverse) ?? ""))
+  )
+    return false;
   if (peer.kind === "remove" || inverse.kind === "remove" || inverse.kind === "add") return false;
-  return !(peer.kind === "rename" && inverse.kind === "rename");
+  return !(field(peer) && field(peer) === field(inverse));
 }
-function apply(state: Canvas, edit: CanvasEdit, origin: "local" | "peer"): Canvas {
+function applyOne(state: Canvas, edit: CanvasEdit, origin: "local" | "peer"): Canvas {
   const { op } = edit;
   const nodes = new Map(state.nodes),
     edges = new Map(state.edges),
-    key = op.id;
+    key = id(op.id);
+  if (op.kind === "set" || op.kind === "unset") property(op.property);
   const node = nodes.get(key),
     wire = edges.get(key);
   let inverse: CanvasOp | undefined;
   function connect(e: Edge) {
-    if (!nodes.has(e.from) || !nodes.has(e.to)) return false;
+    if (!nodes.has(e.from) || !nodes.has(e.to)) throw new RangeError("Missing connection endpoint");
     if (edges.has(e.id) || nodes.has(e.id)) throw new RangeError("Duplicate object ID");
     edges.set(e.id, edge(e));
     return true;
@@ -98,6 +175,12 @@ function apply(state: Canvas, edit: CanvasEdit, origin: "local" | "peer"): Canva
       break;
     case "connect":
       if (connect(op)) inverse = { kind: "remove", id: key };
+      break;
+    case "disconnect":
+      if (wire) {
+        edges.delete(key);
+        inverse = { kind: "connect", ...wire };
+      }
       break;
     case "remove":
       if (node) {
@@ -122,6 +205,57 @@ function apply(state: Canvas, edit: CanvasEdit, origin: "local" | "peer"): Canva
         inverse = { ...op, name: node.name };
       }
       break;
+    case "set":
+      if (node) {
+        const old =
+          op.property === "x" || op.property === "y" || op.property === "name"
+            ? node[op.property]
+            : Object.hasOwn(node.properties ?? {}, op.property)
+              ? node.properties?.[op.property]
+              : undefined;
+        const next =
+          op.property === "x" || op.property === "y" || op.property === "name"
+            ? vertex({ ...node, [op.property]: op.value } as Vertex)
+            : vertex({
+                ...node,
+                properties: { ...node.properties, [op.property]: op.value },
+              });
+        nodes.set(key, next);
+        inverse =
+          old === undefined
+            ? { kind: "unset", id: key, property: op.property }
+            : { kind: "set", id: key, property: op.property, value: old };
+      } else if (wire) {
+        const old = Object.hasOwn(wire.properties ?? {}, op.property) ? wire.properties?.[op.property] : undefined;
+        const next = edge({ ...wire, properties: { ...wire.properties, [op.property]: op.value } });
+        edges.set(key, next);
+        inverse =
+          old === undefined
+            ? { kind: "unset", id: key, property: op.property }
+            : { kind: "set", id: key, property: op.property, value: old };
+      }
+      break;
+    case "unset":
+      if (node && Object.hasOwn(node.properties ?? {}, op.property)) {
+        const properties = node.properties ?? {};
+        const old = properties[op.property];
+        const props = { ...properties };
+        delete props[op.property];
+        const { properties: _properties, ...rest } = node;
+        nodes.set(key, vertex({ ...rest, ...(Object.keys(props).length && { properties: props }) }));
+        inverse = { kind: "set", id: key, property: op.property, value: old };
+      } else if (wire && Object.hasOwn(wire.properties ?? {}, op.property)) {
+        const properties = wire.properties ?? {};
+        const old = properties[op.property];
+        const props = { ...properties };
+        delete props[op.property];
+        const { properties: _properties, ...rest } = wire;
+        edges.set(key, edge({ ...rest, ...(Object.keys(props).length && { properties: props }) }));
+        inverse = { kind: "set", id: key, property: op.property, value: old };
+      }
+      break;
+    case "skip":
+      break;
   }
   const history =
     origin === "peer"
@@ -136,40 +270,72 @@ function apply(state: Canvas, edit: CanvasEdit, origin: "local" | "peer"): Canva
   return { nodes, edges, history, selection: mapSelection(state.selection, { nodes, edges }) };
 }
 
-export const canvas: Adapter<Canvas, CanvasEdit> = {
-  read(text) {
-    const data = JSON.parse(text) as { nodes: Vertex[]; edges: Edge[] };
-    const nodes = new Map<string, Vertex>(),
-      edges = new Map<string, Edge>();
-    for (const n of data.nodes) {
-      if (nodes.has(n.id)) throw new RangeError("Duplicate object ID");
-      nodes.set(n.id, vertex(n));
-    }
-    for (const e of data.edges) {
-      if (nodes.has(e.id) || edges.has(e.id) || !nodes.has(e.from) || !nodes.has(e.to))
-        throw new RangeError("Invalid connection");
-      edges.set(e.id, edge(e));
-    }
-    return { nodes, edges, history: [], selection: [] };
-  },
-  write(state) {
-    return JSON.stringify({ nodes: ordered(state.nodes.values()), edges: ordered(state.edges.values()) });
-  },
-  decode,
-  encode(edit) {
-    return edit.op;
-  },
-  apply,
-  rebase(local, peer) {
-    // A concurrent deletion removes incident connections and makes edits to the target inert.
-    // First accepted rename wins. A move remains independent of a rename.
-    const a = local.op,
-      b = peer.op;
-    if (
-      (a.id === b.id && (b.kind === "remove" || (a.kind === "rename" && b.kind === "rename"))) ||
-      (b.kind === "remove" && a.kind === "connect" && incident(a, b.id))
-    )
-      return [{ op: { kind: "skip", id: a.id } }, peer];
-    return [local, peer];
-  },
-};
+export function createCanvasAdapter(validate?: CanvasValidator): Adapter<Canvas, CanvasEdit> {
+  function applyBatch(state: Canvas, edits: readonly CanvasEdit[], origin: "local" | "peer"): Canvas {
+    if (!edits.length) return state;
+    const candidate = edits.reduce((next, edit) => applyOne(next, edit, origin), state);
+    if (validate?.(candidate, state, edits, origin) === false) throw new CanvasValidationError();
+    return candidate;
+  }
+  return {
+    read(text) {
+      const data = JSON.parse(text) as { nodes: Vertex[]; edges: Edge[] };
+      if (!data || !Array.isArray(data.nodes) || !Array.isArray(data.edges))
+        throw new TypeError("Invalid canvas snapshot");
+      const nodes = new Map<string, Vertex>(),
+        edges = new Map<string, Edge>();
+      for (const value of data.nodes) {
+        const n = vertex(value);
+        if (nodes.has(n.id)) throw new RangeError("Duplicate object ID");
+        nodes.set(n.id, n);
+      }
+      for (const value of data.edges) {
+        const e = edge(value);
+        if (nodes.has(e.id) || edges.has(e.id) || !nodes.has(e.from) || !nodes.has(e.to))
+          throw new RangeError("Invalid connection");
+        edges.set(e.id, e);
+      }
+      const state = { nodes, edges, history: [], selection: [] } as Canvas;
+      if (validate?.(state, state, [], "peer") === false) throw new CanvasValidationError();
+      return state;
+    },
+    write(state) {
+      return JSON.stringify({ nodes: ordered(state.nodes.values()), edges: ordered(state.edges.values()) });
+    },
+    decode,
+    encode(edit) {
+      return edit.op;
+    },
+    apply(state, edit, origin) {
+      return applyBatch(state, [edit], origin);
+    },
+    applyBatch,
+    superseded(local, mapped) {
+      return local.op.kind !== "skip" && mapped.op.kind === "skip";
+    },
+    rebase(local, peer) {
+      // Relative moves commute. For one stable object's property, the first accepted write wins.
+      // A peer deletion makes edits to the target or new wires into it inert.
+      const a = local.op,
+        b = peer.op,
+        sameProperty = a.id === b.id && !!field(a) && field(a) === field(b),
+        sameAdd = a.id === b.id && a.kind === "add" && b.kind === "add",
+        staleTarget = a.id === b.id && (b.kind === "remove" || b.kind === "disconnect");
+      if (sameProperty || sameAdd || staleTarget || (b.kind === "remove" && a.kind === "connect" && incident(a, b.id)))
+        return [{ op: { kind: "skip", id: a.id } }, peer];
+      if (a.id === b.id && a.kind === "move" && b.kind === "set" && (b.property === "x" || b.property === "y")) {
+        const next = { ...a, dx: b.property === "x" ? 0 : a.dx, dy: b.property === "y" ? 0 : a.dy };
+        return [next.dx || next.dy ? { ...local, op: next } : { op: { kind: "skip", id: a.id } }, peer];
+      }
+      if (a.id === b.id && a.kind === "set" && b.kind === "move" && typeof a.value === "number") {
+        if (a.property === "x") return [{ ...local, op: { ...a, value: a.value + b.dx } }, peer];
+        if (a.property === "y") return [{ ...local, op: { ...a, value: a.value + b.dy } }, peer];
+      }
+      if (a.kind === "remove" && b.kind === "connect" && incident(b, a.id))
+        return [local, { op: { kind: "skip", id: b.id } }];
+      return [local, peer];
+    },
+  };
+}
+
+export const canvas = createCanvasAdapter();

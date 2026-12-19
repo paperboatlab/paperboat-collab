@@ -1,4 +1,4 @@
-import { Session, type LiveOptions, type Progress, type Theirs, type Update } from "./transport.js";
+import { Session, STEPS, type LiveOptions, type Progress, type Theirs, type Update } from "./transport.js";
 
 /** Pure operations on immutable editor states. Rebase returns [local over peer, peer over local].
  * Wire values carry document edits only. Selection and undo history stay with the window. */
@@ -9,7 +9,16 @@ export interface Adapter<S, O> {
   encode(op: O): unknown;
   localOnly?(op: O): boolean;
   apply(state: S, op: O, origin: "local" | "peer"): S;
+  /** Apply one accepted batch atomically, running host validation once on its final candidate. */
+  applyBatch?(state: S, ops: readonly O[], origin: "local" | "peer"): S;
+  /** A superseded operation needs a recoverable draft before its replacement can be called saved. */
+  superseded?(local: O, mapped: O): boolean;
   rebase(local: O, peer: O): [O, O];
+}
+
+function applyBatch<S, O>(adapter: Adapter<S, O>, state: S, ops: readonly O[], origin: "local" | "peer") {
+  if (adapter.applyBatch) return adapter.applyBatch(state, ops, origin);
+  return ops.reduce((next, op) => adapter.apply(next, op, origin), state);
 }
 
 type Parts = Record<string, Adapter<unknown, unknown>>;
@@ -49,6 +58,23 @@ export function compose<A extends Parts>(parts: A): Adapter<States<A>, Edit<A>> 
     apply(state, { part, change }, origin) {
       return { ...state, [part]: adapter(part).apply(state[part], change, origin) };
     },
+    applyBatch(state, changes, origin) {
+      const byPart = new Map<string, unknown[]>();
+      for (const { part, change } of changes as { part: string; change: unknown }[]) {
+        const group = byPart.get(part) ?? [];
+        group.push(change);
+        byPart.set(part, group);
+      }
+      const next: Record<string, unknown> = { ...state };
+      for (const [part, ops] of byPart) {
+        const a = adapter(part);
+        next[part] = applyBatch(a, next[part], ops, origin);
+      }
+      return next as States<A>;
+    },
+    superseded(local, mapped) {
+      return adapter(local.part).superseded?.(local.change, mapped.change) ?? false;
+    },
     rebase(local, peer) {
       if (local.part !== peer.part) return [local, peer];
       const [a, b] = adapter(local.part).rebase(local.change, peer.change);
@@ -60,7 +86,7 @@ export function compose<A extends Parts>(parts: A): Adapter<States<A>, Edit<A>> 
   };
 }
 
-type Model<S, O> = Omit<Progress, "unconfirmed"> & { base: S; current: S; unconfirmed: { change: O }[] };
+type Model<S, O> = Omit<Progress, "unconfirmed"> & { base: S; current: S; unconfirmed: { change: O; end: boolean }[] };
 export class DocumentSession<S, O> extends Session<Model<S, O>> {
   private model: Model<S, O>;
   private readonly adapter: Adapter<S, O>;
@@ -84,11 +110,21 @@ export class DocumentSession<S, O> extends Session<Model<S, O>> {
   }
 
   edit(change: O) {
-    const current = this.adapter.apply(this.state, change, "local");
+    this.editBatch([change]);
+  }
+  /** A gesture and its dependent changes must fit one request, including after a reconnect. */
+  editBatch(changes: readonly O[]) {
+    if (!changes.length) return;
+    const pending = changes.filter((change) => !this.adapter.localOnly?.(change));
+    if (pending.length > STEPS) throw new RangeError("Batch exceeds the step limit");
+    const current = applyBatch(this.adapter, this.state, changes, "local");
     this.model = {
       ...this.model,
       current,
-      unconfirmed: this.adapter.localOnly?.(change) ? this.model.unconfirmed : [...this.model.unconfirmed, { change }],
+      unconfirmed: [
+        ...this.model.unconfirmed,
+        ...pending.map((change, i) => ({ change, end: i === pending.length - 1 })),
+      ],
     };
     this.after();
   }
@@ -99,14 +135,18 @@ export class DocumentSession<S, O> extends Session<Model<S, O>> {
     this.after();
   }
   private confirmed(count: number) {
-    let state = this.model.base;
-    for (const { change } of this.model.unconfirmed.slice(0, count)) state = this.adapter.apply(state, change, "peer");
-    return state;
+    return applyBatch(
+      this.adapter,
+      this.model.base,
+      this.model.unconfirmed.slice(0, count).map((x) => x.change),
+      "peer",
+    );
   }
   protected prefix(count: number) {
     return this.adapter.write(this.confirmed(count));
   }
   protected encode(limit: number) {
+    while (limit < this.model.unconfirmed.length && limit > 0 && !this.model.unconfirmed[limit - 1].end) limit--;
     return this.model.unconfirmed.slice(0, limit).map(({ change }) => this.adapter.encode(change));
   }
   protected set(meta: Update) {
@@ -120,22 +160,38 @@ export class DocumentSession<S, O> extends Session<Model<S, O>> {
     } else this.put({ ...this.model, ...meta });
   }
   protected receive(steps: unknown[]) {
-    let { base, current, unconfirmed } = this.model;
+    let { unconfirmed } = this.model;
     try {
-      for (const json of steps) {
-        let peer = this.adapter.decode(json);
-        base = this.adapter.apply(base, peer, "peer");
-        unconfirmed = unconfirmed.map(({ change }) => {
+      const decoded = steps.map((json) => this.adapter.decode(json));
+      const base = applyBatch(this.adapter, this.model.base, decoded, "peer");
+      const rebased: O[] = [];
+      let lost: string | null = null;
+      for (let peer of decoded) {
+        unconfirmed = unconfirmed.map(({ change, end }) => {
           const [next, mapped] = this.adapter.rebase(change, peer);
+          if (this.adapter.superseded?.(change, next)) lost ??= this.text;
           peer = mapped;
-          return { change: next };
+          return { change: next, end };
         });
-        current = this.adapter.apply(current, peer, "peer");
+        rebased.push(peer);
       }
+      let current: S;
+      try {
+        current = applyBatch(this.adapter, this.model.current, rebased, "peer");
+      } catch {
+        // A valid accepted batch can invalidate a pending gesture (e.g. an occupied port).
+        if (!unconfirmed.length || !this.adapter.superseded) return null;
+        lost = this.text;
+        current = base;
+        unconfirmed = [];
+      }
+      return {
+        tr: { ...this.model, base, current, unconfirmed, version: this.version + steps.length },
+        lost,
+      };
     } catch {
       return null;
     }
-    return { tr: { ...this.model, base, current, unconfirmed, version: this.version + steps.length }, lost: null };
   }
   protected whole(snapshot: Theirs) {
     const base = this.adapter.read(snapshot.text);
