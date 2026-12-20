@@ -426,6 +426,18 @@ export class RichTextSession extends Session<Transaction> {
   state: EditorState;
   private view?: EditorView;
   private readonly codec: RichTextOptions;
+  private readonly observers = new Set<(changes: readonly Transaction[]) => void>();
+
+  /** Observe actual applied transactions, including appended plugin changes, without creating an edit. */
+  observe(observer: (changes: readonly Transaction[]) => void) {
+    this.observers.add(observer);
+    return () => void this.observers.delete(observer);
+  }
+
+  /** Map positions from the accepted document to this window's optimistic view. */
+  get pendingMapping() {
+    return new Mapping(this.live.unconfirmed.map((u) => u.step.getMap()));
+  }
   constructor(o: LiveOptions, codec: RichTextOptions) {
     super(o);
     this.codec = codec;
@@ -493,8 +505,16 @@ export class RichTextSession extends Session<Transaction> {
    *  whoever else shows the text hears of it. */
   apply(tr: Transaction, outside = false) {
     const was = this.state.doc;
-    this.state = this.state.apply(tr);
+    const { state, transactions } = this.state.applyTransaction(tr);
+    this.state = state;
     if (this.view && !this.view.isDestroyed) this.view.updateState(this.state);
+    for (const observer of this.observers) {
+      try {
+        observer(transactions);
+      } catch {
+        /* A view observer must not interrupt delivery. */
+      }
+    }
     if (outside && this.state.doc !== was) for (const f of [...this.watched]) f(this.text);
     this.after();
   }

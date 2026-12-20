@@ -52,6 +52,7 @@ const response = (value: unknown): value is SocketResponse =>
 /** Sends accepted edit batches over a socket and leaves document lifecycle requests on the host's normal route. */
 export class WebSocketAsk {
   private nextId = 0;
+  private readonly channel: WebSocketChannel;
   private readonly pending = new Map<
     string,
     { resolve: (answer: Answer) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }
@@ -66,6 +67,7 @@ export class WebSocketAsk {
   readonly ask: Ask;
 
   constructor(channel: WebSocketChannel, fallback: Ask, options: { timeoutMs?: number; maxPending?: number } = {}) {
+    this.channel = channel;
     this.timeoutMs = options.timeoutMs ?? 10_000;
     this.maxPending = options.maxPending ?? 32;
     if (!Number.isSafeInteger(this.timeoutMs) || this.timeoutMs < 1) throw new RangeError("Invalid WebSocket timeout");
@@ -97,6 +99,19 @@ export class WebSocketAsk {
         }
       });
     };
+  }
+
+  /** Best effort only. Never queue, retry or wait for an acknowledgement. */
+  presence(body: Record<string, unknown>) {
+    if (this.disposed || !this.channel.isOpen()) return false;
+    try {
+      const frame = JSON.stringify({ type: "presence", body });
+      if (frame.length > 4096) return false;
+      this.channel.send(frame);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   onEvent(listener: (event: Record<string, unknown>) => void) {
@@ -191,12 +206,37 @@ export class WebSocketEndpoint {
     return this.send({ type: "event", event });
   }
 
+  private presenceHandler?: (body: Record<string, unknown>) => void;
+  private last = 0;
+  private remaining = 0;
+
+  onPresence(handler: (body: Record<string, unknown>) => void) {
+    this.presenceHandler = handler;
+  }
+
   private receive(text: string) {
     if (this.disposed) return;
     let value: unknown;
     try {
       value = JSON.parse(text);
     } catch {
+      return;
+    }
+    if (record(value) && value.type === "presence") {
+      if (!this.presenceHandler || text.length > 4096 || !record(value.body)) return;
+      const now = Date.now();
+      if (now - this.last >= 1000) {
+        this.last = now;
+        this.remaining = 32;
+      }
+      if (this.remaining > 0) {
+        this.remaining--;
+        try {
+          this.presenceHandler(value.body);
+        } catch {
+          /* Invalid or obsolete presence is discarded. */
+        }
+      }
       return;
     }
     if (!record(value) || value.type !== "request" || typeof value.id !== "string" || value.id.length > 128) return;

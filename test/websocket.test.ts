@@ -157,3 +157,33 @@ test("closed sockets use the host fallback and a dropped reply does not invent a
   link.dispose();
   peer.close();
 });
+
+test("ephemeral frames have no replies or retries and a flood cannot occupy the edit queue", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 10000 });
+  const { client, server } = pair();
+  const link = new WebSocketAsk(client, async () => assert.fail("no fallback"));
+  const endpoint = new WebSocketEndpoint(server, () => ({ status: 200, body: { version: 1 } }));
+  let count = 0,
+    replies = 0;
+  client.onMessage(() => replies++);
+  endpoint.onPresence((body) => {
+    count++;
+    assert.equal(body.pos, 1);
+  });
+  assert.equal(link.presence({ payload: "a".repeat(4096) }), false);
+  for (let i = 0; i < 80; i++) link.presence({ pos: 1 });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual([count, replies], [32, 0]);
+  assert.equal((await link.ask("steps", {})).status, 200);
+  t.mock.timers.tick(1000);
+  link.presence({ pos: 1 });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual([count, replies], [33, 1]);
+  client.close();
+  assert.equal(link.presence({ pos: 1 }), false);
+  client.reopen();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(count, 33);
+  endpoint.dispose();
+  link.dispose();
+});

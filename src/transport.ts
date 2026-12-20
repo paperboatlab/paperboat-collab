@@ -220,6 +220,14 @@ export abstract class Session<T> {
     }
   }
 
+  /** Only a joined, visible document may publish ephemeral positions. */
+  get presenceBase() {
+    if (!this.here || !this.session || this.parked || this.ended || this.gone || this.off || this.live.closed)
+      return undefined;
+    const { epoch, version } = this.live;
+    return { path: this.path, session: this.session, epoch, version };
+  }
+
   subscribe(f: (status: LiveStatus) => void) {
     this.heard.add(f);
     return () => void this.heard.delete(f);

@@ -52,3 +52,32 @@ export function mapRange(range: Range, map: (pos: number, bias: -1 | 1) => numbe
   const end = Math.max(start, map(Math.max(anchor, head), -1));
   return anchor < head ? { anchor: start, head: end } : { anchor: end, head: start };
 }
+
+/** A text edge, or a point within the node starting at that edge. */
+export type Pointer = { pos: number; point?: { x: number; y: number } };
+export type TextPresence = { pointer: Pointer | null; selection: Range | null };
+
+const at = (p: unknown, size: number): p is number =>
+  typeof p === "number" && Number.isSafeInteger(p) && p >= 0 && p <= size;
+const fraction = (n: unknown): n is number => typeof n === "number" && n >= 0 && n <= 1;
+
+/** Validate against the host's document and discard any extra fields, including claimed identities. */
+export function textPresence(value: unknown, size: number): TextPresence | undefined {
+  if (!value || typeof value !== "object") return;
+  const { pointer, selection } = value as TextPresence;
+  if (selection !== null && (!selection || !at(selection.anchor, size) || !at(selection.head, size))) return;
+  if (pointer !== null && (!pointer || !at(pointer.pos, size))) return;
+  const point = pointer?.point;
+  if (point !== undefined && (!point || pointer?.pos === size || !fraction(point.x) || !fraction(point.y))) return;
+  return {
+    selection: selection && { anchor: selection.anchor, head: selection.head },
+    pointer: pointer && { pos: pointer.pos, ...(point ? { point: { x: point.x, y: point.y } } : {}) },
+  };
+}
+
+export function mapPresence(value: TextPresence, map: (pos: number, bias: -1 | 1) => number): TextPresence {
+  return {
+    selection: value.selection && mapRange(value.selection, map),
+    pointer: value.pointer && { ...value.pointer, pos: map(value.pointer.pos, 1) },
+  };
+}
