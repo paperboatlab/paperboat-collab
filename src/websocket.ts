@@ -7,6 +7,7 @@ export type SocketMessage = SocketRequest | SocketResponse | SocketEvent;
 
 /** Small host adapter over either a browser WebSocket or a server WebSocket implementation. */
 export interface WebSocketChannel {
+  bufferedAmount?: () => number;
   isOpen(): boolean;
   send(text: string): void;
   onMessage(listener: (text: string) => void): () => void;
@@ -203,6 +204,7 @@ export class WebSocketEndpoint {
   }
 
   event(event: Record<string, unknown>) {
+    if (event.type === "live-presence" && (this.channel.bufferedAmount?.() ?? 0) >= PRESENCE_BACKLOG) return false;
     return this.send({ type: "event", event });
   }
 
@@ -285,5 +287,120 @@ export class WebSocketEndpoint {
     if (this.disposed) return;
     this.disposed = true;
     this.off();
+  }
+}
+
+const PRESENCE_BACKLOG = 64 * 1024;
+
+export interface PresenceChannel {
+  listenPresence(listener: (event?: Record<string, unknown>) => void): () => void;
+  publish(data: Record<string, unknown>): boolean;
+}
+
+type SessionConnection = Pick<
+  WebSocket,
+  "addEventListener" | "removeEventListener" | "close" | "readyState" | "bufferedAmount" | "send"
+>;
+export type SessionSocketOptions = {
+  fallback: Ask;
+  online: () => boolean;
+  connect: () => SessionConnection | undefined;
+  onEvent: (event: Record<string, unknown>) => void;
+  recover: () => void;
+};
+
+/** One socket per authenticated window. Only successful joins may start an
+ * upgrade. An ambiguous edit needs a rejoin before it can be retried. */
+export class SessionSocket implements PresenceChannel {
+  private readonly presence = new Set<(event?: Record<string, unknown>) => void>();
+  listenPresence(f: (event?: Record<string, unknown>) => void) {
+    this.presence.add(f);
+    return () => void this.presence.delete(f);
+  }
+  publish(data: Record<string, unknown>) {
+    return (
+      this.options.online() &&
+      !!this.socket &&
+      this.socket.bufferedAmount < PRESENCE_BACKLOG &&
+      !!this.link?.presence(data)
+    );
+  }
+  private generation = 0;
+  private oversized = false;
+  private socket?: SessionConnection;
+  private link?: WebSocketAsk;
+  private retry?: ReturnType<typeof setTimeout>;
+  private readonly options: SessionSocketOptions;
+  constructor(options: SessionSocketOptions) {
+    this.options = options;
+  }
+
+  ask: Ask = async (route, body, keepalive) => {
+    if (route === "join") {
+      const generation = this.generation;
+      const result = await this.options.fallback(route, body, keepalive);
+      if (generation === this.generation && result.status === 200 && result.body?.session) this.open();
+      return result;
+    }
+    const link = this.link;
+    if (!link || route !== "steps" || this.socket?.readyState !== 1 || !this.options.online())
+      return this.options.fallback(route, body, keepalive);
+    try {
+      return await link.ask(route, body, keepalive);
+    } catch (error) {
+      // A timeout may follow acceptance. Rejoin for the receipt before sending more.
+      if (this.link === link) this.reconnect();
+      throw error;
+    }
+  };
+
+  private open() {
+    if (this.oversized || this.socket || !this.options.online()) return;
+    let socket: SessionConnection | undefined;
+    try {
+      socket = this.options.connect();
+    } catch {
+      return;
+    }
+    if (!socket) return;
+    this.socket = socket;
+    // A large paste can exceed the frame limit. Let the ordinary HTTP size
+    // check answer it after rejoin instead of reconnecting in a loop.
+    socket.addEventListener("close", (e) => {
+      if (this.socket === socket && e.code === 1009) this.oversized = true;
+    });
+    const link = new WebSocketAsk(socketChannel(socket), this.options.fallback);
+    this.link = link;
+    let opened = false;
+    link.onOpen(() => {
+      opened = true;
+      for (const f of this.presence) f();
+    });
+    link.onEvent((e) => {
+      if (e.type === "live-presence") {
+        for (const f of this.presence) f(e);
+      } else this.options.onEvent(e);
+    });
+    link.onClose(() => {
+      if (opened) this.reconnect();
+      else this.close();
+    });
+  }
+
+  private reconnect() {
+    this.close();
+    // Rejected requests mark their sessions offline first. A successful
+    // authenticated join opens the replacement socket.
+    this.retry = setTimeout(this.options.recover, 250);
+  }
+
+  close() {
+    this.generation++;
+    for (const f of this.presence) f();
+    clearTimeout(this.retry);
+    this.link?.dispose();
+    this.link = undefined;
+    this.socket?.close();
+    this.socket = undefined;
   }
 }

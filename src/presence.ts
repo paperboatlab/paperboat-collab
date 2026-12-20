@@ -1,3 +1,5 @@
+import type { OrderedSession, Position, Scope } from "./core.js";
+
 export type Participant = {
   actor: string;
   name: string;
@@ -80,4 +82,65 @@ export function mapPresence(value: TextPresence, map: (pos: number, bias: -1 | 1
     selection: value.selection && mapRange(value.selection, map),
     pointer: value.pointer && { ...value.pointer, pos: map(value.pointer.pos, 1) },
   };
+}
+
+type PresenceSource = Position & { path: string; by: string; name: string; color: number };
+export type TextPresenceEvent = PresenceSource & { type: "live-presence"; value: TextPresence | null };
+
+/** One relay per workspace. The host supplies the authenticated scope and
+ * identity and delivers only to authorized windows displaying this document.
+ * Retain routing metadata for departures, never the positions themselves. */
+export class TextPresenceRelay {
+  private readonly active = new Map<string, { scope: Scope; source: PresenceSource }>();
+  private readonly emit: (scope: Scope, event: TextPresenceEvent) => void;
+
+  constructor(emit: (scope: Scope, event: TextPresenceEvent) => void) {
+    this.emit = emit;
+  }
+
+  receive(
+    order: OrderedSession<unknown>,
+    scope: Scope,
+    identity: { name: string; color: number },
+    size: number,
+    body: Record<string, unknown>,
+  ) {
+    if (
+      !order.permits(scope) ||
+      body.path !== scope.document ||
+      body.session !== order.id ||
+      body.epoch !== order.epoch ||
+      body.version !== order.version
+    )
+      return;
+    const value = textPresence(body, size);
+    if (!value) return;
+    if (!value.pointer && !value.selection) return this.clear(scope.window, scope.document);
+    const previous = this.active.get(scope.window)?.source;
+    if (
+      previous &&
+      (previous.path !== scope.document || previous.session !== order.id || previous.epoch !== order.epoch)
+    ) {
+      this.clear(scope.window);
+    }
+    const source = {
+      path: scope.document,
+      session: order.id,
+      epoch: order.epoch,
+      version: order.version,
+      by: scope.window,
+      name: identity.name,
+      color: identity.color,
+    };
+    this.active.set(scope.window, { scope, source });
+    this.emit(scope, { ...source, type: "live-presence", value });
+  }
+
+  clear(id: string, document?: string) {
+    const entry = this.active.get(id);
+    if (!entry || (document !== undefined && entry.source.path !== document)) return;
+    const { scope, source } = entry;
+    this.active.delete(id);
+    this.emit(scope, { ...source, type: "live-presence", value: null });
+  }
 }

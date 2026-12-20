@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { OrderedSession } from "@paperboatlab/collab/core";
-import { WebSocketAsk, WebSocketEndpoint, type WebSocketChannel } from "@paperboatlab/collab/websocket";
+import { SessionSocket, WebSocketAsk, WebSocketEndpoint, type WebSocketChannel } from "@paperboatlab/collab/websocket";
 
 class MemoryChannel implements WebSocketChannel {
   peer?: MemoryChannel;
@@ -186,4 +186,82 @@ test("ephemeral frames have no replies or retries and a flood cannot occupy the 
   assert.equal(count, 33);
   endpoint.dispose();
   link.dispose();
+});
+
+test("a session socket starts after a join, separates transient events and rejoins on a lost reply", async () => {
+  const frames: string[] = [],
+    http: string[] = [],
+    events: unknown[] = [],
+    presence: unknown[] = [];
+  let connected = 0;
+  const wire = Object.assign(new EventTarget(), {
+    readyState: 1 as 1 | 3,
+    bufferedAmount: 0,
+    close() {
+      this.readyState = 3;
+    },
+    send(data: unknown) {
+      frames.push(String(data));
+    },
+  });
+  let recovered = () => {};
+  const rejoining = new Promise<void>((resolve) => {
+    recovered = resolve;
+  });
+  const socket = new SessionSocket({
+    online: () => true,
+    recover: () => recovered(),
+    connect() {
+      connected++;
+      return wire;
+    },
+    onEvent: (e) => events.push(e),
+    fallback: async (route) => {
+      http.push(route);
+      return { status: 200, body: { session: "s" } };
+    },
+  });
+  const off = socket.listenPresence((e) => presence.push(e));
+  await socket.ask("steps", {});
+  assert.equal(connected, 0);
+  await socket.ask("join", {});
+  await socket.ask("join", {});
+  assert.equal(connected, 1);
+  wire.dispatchEvent(new Event("open"));
+  for (const type of ["live-presence", "live-steps"]) {
+    wire.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "event", event: { type } }) }));
+  }
+  assert.deepEqual(events, [{ type: "live-steps" }]);
+  assert.deepEqual(presence, [undefined, { type: "live-presence" }]);
+  assert.equal(socket.publish({ pos: 1 }), true);
+  wire.bufferedAmount = 65536;
+  assert.equal(socket.publish({ pos: 2 }), false);
+  const ack = socket.ask("steps", { batch: "b" });
+  wire.dispatchEvent(new Event("close"));
+  await assert.rejects(ack, /closed/);
+  assert.deepEqual(
+    frames.map((f) => JSON.parse(f).type),
+    ["presence", "request"],
+  );
+  assert.deepEqual(http, ["steps", "join", "join"]);
+  await rejoining;
+  assert.deepEqual(presence, [undefined, { type: "live-presence" }, undefined]);
+  assert.equal(socket.publish({ pos: 3 }), false);
+  off();
+  socket.close();
+});
+
+test("backpressure drops presence while edit notifications still go through", async () => {
+  const { client, server } = pair();
+  const endpoint = new WebSocketEndpoint(Object.assign(server, { bufferedAmount: () => 65536 }), () => ({
+    status: 200,
+    body: null,
+  }));
+  const messages: string[] = [];
+  client.onMessage((raw) => messages.push(JSON.parse(raw).event.type));
+  assert.equal(endpoint.event({ type: "live-presence" }), false);
+  assert.equal(endpoint.event({ type: "live-steps" }), true);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(messages, ["live-steps"]);
+  endpoint.dispose();
 });
