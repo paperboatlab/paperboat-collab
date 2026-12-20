@@ -79,7 +79,7 @@ class Host {
       if (route === "save") {
         if (this.blocked) {
           this.broadcast("live-held", { why: "full" });
-          return reply(200, { saved: false, why: "full" });
+          return reply(200, { session, epoch, version, saved: false, why: "full" });
         }
         this.disk = adapter.write(this.state);
         this.broadcast("live-saved", {});

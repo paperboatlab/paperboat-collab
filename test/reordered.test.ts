@@ -354,6 +354,7 @@ for (const Editor of [Rich, CodeEditor])
       "before",
       "during",
       "missing",
+      "stale failure",
       "session",
       "epoch",
       "version",
@@ -411,6 +412,7 @@ for (const Editor of [Rich, CodeEditor])
               if (fault === "before" || fault === "during") return { status: 409, body: { join: true } };
               if (fault === "failure") return ok({ ...observed, saved: false, why: "full" });
               if (fault === "missing") return ok({ saved: true });
+              if (fault === "stale failure") return ok({ ...observed, epoch: 0, saved: false, why: "stale" });
               if (fault === "restart") {
                 session = "two";
                 version = 0;

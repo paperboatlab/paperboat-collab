@@ -113,7 +113,7 @@ function fixture<E extends Editor>(editor: (options: LiveOptions) => E) {
         return ok({ kept: true });
       }
       if (route === "leave" && host.loseLeave) throw new Error("offline");
-      if (host.fail) return ok({ saved: false, why: "full" });
+      if (host.fail) return ok({ session: host.session, epoch: 1, version: host.version, saved: false, why: "full" });
       host.disk = page.client.text;
       return ok({ session: host.session, epoch: 1, version: host.version, saved: true });
     },

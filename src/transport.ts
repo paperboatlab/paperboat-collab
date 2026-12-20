@@ -418,7 +418,8 @@ export abstract class Session<T> {
       if (session !== this.session || this.live.epoch !== epoch || this.ended) return { saved: false };
       if (
         r.status === 409 ||
-        (r.status === 200 && r.body?.saved !== false && !matchesPosition({ session, epoch, version }, r.body))
+        (r.status === 200 &&
+          (!matchesPosition({ session, epoch, version }, r.body) || typeof r.body?.saved !== "boolean"))
       ) {
         await this.settle();
         return { saved: false };
