@@ -129,8 +129,9 @@ export abstract class Session<T> {
   private off = false;
   /** Why the server can't write the file, while it can't. */
   private held: string | undefined;
-  /** A write may finish on the stream before the join or Save response arrives. */
-  private writeEvent = 0;
+  /** New write requests, stream notices and authoritative joins supersede older HTTP receipts,
+   * even when a retry writes the very same version. */
+  private writeGeneration = 0;
   private writeSequence = 0;
   /** Words that have no place in the document any more and couldn't be kept as a version yet: nothing is sent until they are. */
   private keeping: { version?: number; text: string }[] = [];
@@ -204,7 +205,7 @@ export abstract class Session<T> {
     if (this.ended || !this.here || !this.parked) return;
     // words that couldn't be sent keep the window in the document until they are (after())
     if (this.pending || this.held || this.restarting) return; // still need to hear when a failed write succeeds
-    const before = this.writeEvent,
+    const generation = ++this.writeGeneration,
       session = this.session,
       { epoch, version } = this.live,
       flush = !this.sealed && version !== this.live.written;
@@ -231,13 +232,15 @@ export abstract class Session<T> {
       }
       if (reply.status === 200 && reply.body?.saved === false) {
         // A failed flush leaves the window subscribed to the writer's retry.
-        if (before === this.writeEvent) this.held = typeof reply.body.why === "string" ? reply.body.why : "held";
+        if (generation === this.writeGeneration)
+          this.held = typeof reply.body.why === "string" ? reply.body.why : "held";
         this.after();
         return;
       }
       this.here = false;
       this.awaitingWrite = false;
-      if (flush && reply.body?.saved === true && before === this.writeEvent) this.set({ written: version });
+      if (flush && reply.body?.saved === true && generation === this.writeGeneration)
+        this.set({ written: Math.max(version, this.live.written) });
     } catch {
       // A lost flush may have committed. Rejoin before considering it closed.
       if (flush) {
@@ -353,12 +356,12 @@ export abstract class Session<T> {
       void this.restart(e as Theirs).then(() => this.after());
     } else if (e.type === "live-saved") {
       if (e.epoch !== this.live.epoch || typeof e.version !== "number" || e.version < this.live.written) return;
-      this.writeEvent++;
+      this.writeGeneration++;
       this.held = undefined;
       this.set({ written: e.version });
     } else if (e.type === "live-held") {
       if (e.epoch !== undefined && e.epoch !== this.live.epoch) return;
-      this.writeEvent++;
+      this.writeGeneration++;
       this.held = typeof e.why === "string" ? e.why : "held";
       this.after();
     } else if (e.type === "live-gone") this.stop("gone");
@@ -410,12 +413,18 @@ export abstract class Session<T> {
       await this.pump();
     }
     if (this.ended || this.pending || this.settling || this.restarting) return { saved: false };
-    const before = this.writeEvent,
+    const generation = ++this.writeGeneration,
       session = this.session,
       { epoch, version } = this.live;
     try {
       const r = await this.ask("save", { window: this.window, path: this.path, session, epoch, version });
       if (session !== this.session || this.live.epoch !== epoch || this.ended) return { saved: false };
+      if (generation !== this.writeGeneration) {
+        return {
+          saved: this.live.version === version && this.status().head === "saved",
+          ...(this.held && { why: this.held }),
+        };
+      }
       if (
         r.status === 409 ||
         (r.status === 200 &&
@@ -424,20 +433,25 @@ export abstract class Session<T> {
         await this.settle();
         return { saved: false };
       }
+      if (this.live.version !== version) return { saved: false };
       const saved = r.status === 200 && r.body?.saved === true,
         why = typeof r.body?.why === "string" ? r.body.why : undefined;
-      if (before === this.writeEvent && this.live.epoch === epoch) {
-        if (saved) {
-          this.held = undefined;
-          this.set({ written: version });
-        } else if (why) {
-          this.held = why;
-          this.after();
-        }
+      if (saved) {
+        this.held = undefined;
+        this.set({ written: Math.max(version, this.live.written) });
+      } else if (why) {
+        this.held = why;
+        this.after();
       }
       return { saved: saved && this.live.version === version && !this.pending && !this.held, ...(why ? { why } : {}) };
     } catch {
-      this.away();
+      if (
+        generation === this.writeGeneration &&
+        session === this.session &&
+        epoch === this.live.epoch &&
+        version === this.live.version
+      )
+        this.away();
       return { saved: false };
     }
   }
@@ -487,7 +501,6 @@ export abstract class Session<T> {
     if (this.ended) return;
     if (!this.connected()) return this.away();
     let j: Answer;
-    const before = this.writeEvent;
     try {
       // a document that no longer shows is joined only to send what waits in it: the window still shows its own document
       j = await this.ask("join", {
@@ -506,6 +519,7 @@ export abstract class Session<T> {
     const b = j.body ?? {},
       first = !this.joined;
     if (b.sealed) {
+      this.writeGeneration++;
       this.joined = this.here = this.sealed = true;
       return;
     }
@@ -520,7 +534,9 @@ export abstract class Session<T> {
       (b.epoch < live.epoch || (b.epoch === live.epoch && b.version < live.version))
     )
       return;
-    if (before === this.writeEvent) this.held = !b.saved && typeof b.why === "string" ? b.why : undefined;
+    // Invalidate outstanding Saves before awaiting any catch-up steps.
+    const generation = ++this.writeGeneration;
+    this.held = !b.saved && typeof b.why === "string" ? b.why : undefined;
     const previous = this.session,
       reopened = !first && b.session !== previous;
     this.session = b.session;
@@ -552,8 +568,14 @@ export abstract class Session<T> {
       } else if (r.status === 409 && s.busy) this.later(() => void this.settle(), this.busyMs);
       else if (r.status !== 200) this.refused(r);
     }
-    if (before === this.writeEvent && this.live.epoch === b.epoch && this.live.version === b.version) {
-      this.set({ written: b.saved ? b.version : Math.min(b.version - 1, this.live.written) });
+    if (
+      generation === this.writeGeneration &&
+      this.live.epoch === b.epoch &&
+      this.live.version === b.version &&
+      b.saved &&
+      b.version > this.live.written
+    ) {
+      this.set({ written: b.version });
     }
   }
 

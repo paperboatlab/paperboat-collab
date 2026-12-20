@@ -642,3 +642,78 @@ for (const kind of ["disconnect", "remove"] as const)
           }
           assert.deepEqual(host.recovery, []);
         });
+
+for (const kind of ["disconnect", "remove"] as const)
+  for (const cancelFirst of [true, false])
+    for (const first of ["a", "b"] as const)
+      for (const supersede of [true, false])
+        test(`batched ${kind} ${cancelFirst ? "before" : "after"} rename, ${supersede ? "peer replaces" : "sender undoes"} rename, restore ${first} first`, async () => {
+          const host = new Host();
+          const { nodes } = JSON.parse(graph);
+          const graphWith = (name: string, edges: unknown[] = []) =>
+            JSON.stringify({
+              source: text,
+              diagram: JSON.stringify({ nodes: [...nodes, { id: "c", x: 0, y: 4, name }], edges }),
+            });
+          host.disk = graphWith("C", [{ id: "e", from: "a", to: "b", properties: { label: "old" } }]);
+          host.state = adapter.read(host.disk);
+          // A separate peer can take the name while B's node Undo is still on top.
+          const peer = host.client("peer"),
+            a = host.client("a"),
+            b = host.client("b");
+          await host.drain();
+          for (const [client, id] of [
+            [a, "a"],
+            [b, "b"],
+          ] as const) {
+            client.edit({ part: "diagram", change: { op: { kind: "remove", id } } });
+            await host.drain();
+          }
+          const restoreA = () => undoCanvas(a.state.diagram)?.op;
+          const before = restoreA();
+          assert.ok(before?.kind === "add" && before.deferred?.[0].id === "e");
+          const cancel = { part: "diagram", change: { op: { kind, id: "e" } } } as const;
+          const rename = { part: "diagram", change: { op: { kind: "rename", id: "c", name: "local" } } } as const;
+          a.editBatch(cancelFirst ? [cancel, rename] : [rename, cancel]);
+          await host.drain();
+          assert.equal(a.state.diagram.history.length, 2);
+          assert.equal(restoreA()?.kind, "rename");
+          const undo = async (client: ObservedSession) => {
+            const change = undoCanvas(client.state.diagram);
+            assert.ok(change);
+            client.edit({ part: "diagram", change });
+            await host.drain();
+          };
+          if (supersede) {
+            peer.edit({ part: "diagram", change: { op: { kind: "rename", id: "c", name: "peer" } } });
+            await host.drain();
+          } else await undo(a);
+          const order = first === "a" ? [a, b] : [b, a];
+          const histories = [a.state.diagram.history, b.state.diagram.history];
+          for (const client of order) {
+            await undo(client);
+          }
+          const expected = graphWith(supersede ? "peer" : "C");
+          assert.equal((await a.save()).saved, true);
+          assert.equal(host.disk, expected);
+          assert.equal(adapter.write(host.state), expected);
+          const fresh = host.client("new");
+          await host.drain();
+          for (const client of [a, b, peer, fresh]) {
+            assert.equal(client.text, expected);
+            assert.equal(client.confirmedText, expected);
+            assert.equal(client.version, 7);
+          }
+          for (const [index, history] of histories.entries()) {
+            const inverse = history.find(([op]) => op.kind === "add")?.[0];
+            assert.ok(inverse?.kind === "add");
+            assert.equal(inverse.id, index === 0 ? "a" : "b");
+            assert.deepEqual(inverse.edges, []);
+            assert.equal(inverse.deferred, undefined);
+          }
+          assert.deepEqual(a.state.diagram.history, []);
+          assert.deepEqual(fresh.state.diagram.history, []);
+          assert.deepEqual(b.state.diagram.history, []);
+          assert.deepEqual(peer.state.diagram.history, supersede ? [[{ kind: "rename", id: "c", name: "local" }]] : []);
+          assert.deepEqual(host.recovery, []);
+        });

@@ -397,8 +397,8 @@ export function createCanvasAdapter(validate?: CanvasValidator): Adapter<Canvas,
     if (origin === "local") {
       const undoCount = edits.filter((edit) => edit.undo).length;
       if (undoCount && edits.length !== 1) throw new RangeError("Undo is a separate gesture");
-      if (undoCount) candidate = { ...candidate, history: state.history.slice(0, -1) };
-      else if (inverses.length) candidate = { ...candidate, history: [...state.history, inverses.reverse()] };
+      if (undoCount) candidate = { ...candidate, history: candidate.history.slice(0, -1) };
+      else if (inverses.length) candidate = { ...candidate, history: [...candidate.history, inverses.reverse()] };
     }
     if (validate?.(candidate, state, ops, origin) === false) throw new CanvasValidationError();
     return candidate;

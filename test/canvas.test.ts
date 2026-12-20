@@ -534,3 +534,17 @@ for (const kind of ["disconnect", "remove"] as const)
     assert.deepEqual([...reopened.edges.keys()], ["e1", "other"]);
     assert.deepEqual(kept, []);
   });
+
+test("popping an Undo keeps cancellation applied to older restoration history", () => {
+  const removed = canvas.apply(read(), { op: { kind: "remove", id: "n0" } }, "local");
+  // An inverse that deletes a now-invisible connection must still cancel it.
+  const state = { ...removed, history: [...removed.history, [{ kind: "remove" as const, id: "e0" }]] };
+  const pop = undo(state);
+  assert.ok(pop);
+  const filtered = canvas.apply(state, pop, "local");
+  const restore = undo(filtered);
+  assert.ok(restore);
+  const restored = canvas.apply(filtered, restore, "local");
+  assert.deepEqual([...restored.edges.keys()], ["e1"]);
+  assert.deepEqual(restored.history, []);
+});

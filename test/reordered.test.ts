@@ -471,3 +471,142 @@ for (const Editor of [Rich, CodeEditor])
         assert.equal(fresh.status().head, "saved");
         assert.equal(fresh.text, disk);
       });
+
+for (const Editor of [Rich, CodeEditor])
+  for (const timing of [
+    "retry",
+    "failure",
+    "success",
+    "catch-up",
+    "lost",
+    "stream",
+    "failure after successful catch-up",
+    "second Save",
+    "flushed leave",
+    "lost leave",
+  ] as const)
+    test(`${Editor.name} preserves newer write evidence across a delayed ${timing}`, async () => {
+      let version = 0,
+        text = "red",
+        disk = text,
+        held = false,
+        joins = 0,
+        saves = 0,
+        leaves = 0;
+      const jobs: (() => void)[] = [];
+      const position = () => ({ session: "one", epoch: 1, version });
+      const step =
+        Editor === Rich
+          ? new Transform(doc("first red")).insert(10, schema.text(" two")).steps[0].toJSON()
+          : ChangeSet.of({ from: 9, insert: " two" }, 9).toJSON();
+      let release!: () => void, resume!: () => void;
+      const old = new Promise<void>((done) => {
+        release = done;
+      });
+      const catchingUp = new Promise<void>((done) => {
+        resume = done;
+      });
+      const options: LiveOptions = {
+        path: "note",
+        window: "a",
+        text,
+        connected: () => true,
+        later: (job) => jobs.push(job),
+        async ask(route, body) {
+          const ok = (body: Record<string, unknown>) => ({ status: 200, body });
+          if (route === "join") {
+            joins++;
+            return ok({ ...position(), text, saved: text === disk, ...(held && { why: "new failure" }) });
+          }
+          if (route === "steps") {
+            if ((body.steps as unknown[]).length) {
+              text = "first red";
+              return ok({ version: ++version });
+            }
+            if (timing === "catch-up") await catchingUp;
+            return { status: 409, body: { version, steps: [{ by: "b", version, step }] } };
+          }
+          if (route === "leave") {
+            leaves++;
+            if (!body.flush) return ok({});
+            disk = text;
+            if (timing === "lost leave") throw new Error("offline");
+            return ok({ ...position(), saved: true });
+          }
+          assert.equal(route, "save");
+          if (++saves === 1) {
+            const failed = [
+              "retry",
+              "failure after successful catch-up",
+              "second Save",
+              "flushed leave",
+              "stream",
+            ].includes(timing);
+            if (!failed) disk = text;
+            const receipt = { ...position(), saved: !failed, ...(failed && { why: "old failure" }) };
+            await old;
+            if (timing === "lost") throw new Error("offline");
+            return ok(receipt);
+          }
+          disk = text;
+          held = false;
+          return ok({ ...position(), saved: true });
+        },
+      };
+      const a = new Editor(options);
+      a.start();
+      await turn();
+      a.type("first ");
+      for (const job of jobs.splice(0)) job();
+      await turn();
+      assert.deepEqual([a.progress.version, a.progress.written], [1, 0]);
+      if (timing === "lost leave") {
+        await a.part();
+        assert.equal(a.progress.written, 0);
+        assert.equal(a.status().away, true);
+        a.again();
+        await turn();
+        assert.equal(joins, 2);
+      } else {
+        const answer = a.save();
+        await turn();
+        if (timing === "second Save") assert.equal((await a.save()).saved, true);
+        else if (timing === "flushed leave") await a.part();
+        else {
+          if (timing !== "retry") {
+            version++;
+            text += " two";
+          }
+          held = timing === "failure" || timing === "catch-up";
+          if (timing === "stream") a.event({ ...position(), type: "live-steps", path: "note", from: 2, steps: [step] });
+          else {
+            if (!held) disk = text;
+            a.away();
+            a.again();
+            await turn();
+            assert.equal(joins, 2);
+          }
+        }
+        release();
+        const result = await answer;
+        resume();
+        await turn();
+        assert.equal(result.why, held ? "new failure" : undefined);
+        assert.equal(result.saved, version === 1);
+      }
+      assert.equal(a.text, text);
+      assert.equal(a.status().away, false);
+      assert.equal(a.status().why, held ? "new failure" : undefined);
+      assert.equal(a.progress.written, disk === text ? version : 0);
+      assert.equal(a.status().head, held ? "not saved" : disk === text ? "saved" : "saving");
+      if (disk !== text) assert.equal((await a.save()).saved, true);
+      await a.part();
+      assert.equal(leaves, timing === "lost leave" ? 2 : 1);
+      assert.equal(a.progress.written, version);
+      assert.equal(disk, text);
+      const fresh = new Editor({ ...options, window: "fresh", text: disk });
+      fresh.start();
+      await turn();
+      assert.equal(fresh.status().head, "saved");
+      assert.equal(fresh.text, disk);
+    });
