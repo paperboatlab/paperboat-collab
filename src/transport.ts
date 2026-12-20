@@ -190,12 +190,18 @@ export abstract class Session<T> {
     this.parked = true;
     return this.leave();
   }
-  private leave(): Promise<void> {
+  private async leave(): Promise<void> {
     if (!this.leaving)
       this.leaving = this.go().finally(() => {
         this.leaving = undefined;
       });
-    return this.leaving;
+    await this.leaving;
+    // A conflicting receipt schedules a join, which itself waits for go().
+    if (this.awaitingWrite && this.settling) {
+      await this.settling;
+      // A clean parked rejoin starts a final, non-flushing leave.
+      await this.leaving;
+    }
   }
   private async go() {
     await this.settling; // a join on its way: this window's way into the document
@@ -230,7 +236,20 @@ export abstract class Session<T> {
         void this.settle();
         return;
       }
-      if (reply.status === 200 && reply.body?.saved === false) {
+      // Stream and HTTP delivery can invert either way. A successful flush
+      // already detached us on the host. A failed one kept us subscribed.
+      // Resolve conflicting evidence by rejoining before finalizing leave.
+      const consistent =
+        flush && !reply.body?.saved ? !!this.held : !this.held && this.live.written === this.live.version;
+      if (generation !== this.writeGeneration && !consistent) {
+        this.awaitingWrite = true;
+        void this.settle();
+        // The matching receipt proves this prefix even if a different
+        // session answers the join. Keep any error until we hear back.
+        if (flush && reply.body?.saved) this.set({ written: Math.max(version, this.live.written) });
+        return;
+      }
+      if (reply.body?.saved === false) {
         // A failed flush leaves the window subscribed to the writer's retry.
         if (generation === this.writeGeneration)
           this.held = typeof reply.body.why === "string" ? reply.body.why : "held";
@@ -239,8 +258,7 @@ export abstract class Session<T> {
       }
       this.here = false;
       this.awaitingWrite = false;
-      if (flush && reply.body?.saved === true && generation === this.writeGeneration)
-        this.set({ written: Math.max(version, this.live.written) });
+      if (flush && generation === this.writeGeneration) this.set({ written: Math.max(version, this.live.written) });
     } catch {
       // A lost flush may have committed. Rejoin before considering it closed.
       if (flush) {
@@ -356,6 +374,11 @@ export abstract class Session<T> {
       void this.restart(e as Theirs).then(() => this.after());
     } else if (e.type === "live-saved") {
       if (e.epoch !== this.live.epoch || typeof e.version !== "number" || e.version < this.live.written) return;
+      // Without a sequence, an older prefix cannot clear a newer failure.
+      if (e.sequence === undefined && e.version < this.live.version) {
+        if (e.version > this.live.written) this.set({ written: e.version });
+        return;
+      }
       this.writeGeneration++;
       this.held = undefined;
       this.set({ written: e.version });

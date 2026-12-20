@@ -610,3 +610,181 @@ for (const Editor of [Rich, CodeEditor])
       assert.equal(fresh.status().head, "saved");
       assert.equal(fresh.text, disk);
     });
+
+for (const Editor of [Rich, CodeEditor])
+  for (const timing of [
+    "held first",
+    "both late",
+    "both early",
+    "lost notice",
+    "duplicate",
+    "unsequenced",
+    "unsequenced new failure",
+    "retry before failed receipt",
+    "save before leave",
+    "new failure",
+    "replacement",
+    "new session",
+    "close",
+  ] as const)
+    test(`${Editor.name} reconciles a reader's flush across competing write notices: ${timing}`, async () => {
+      let session = "one",
+        epoch = 1,
+        version = 0,
+        sequence = 0,
+        text = "red",
+        disk = text,
+        why: string | undefined;
+      const position = () => ({ session, epoch, version });
+      const newerFailure = timing.endsWith("new failure");
+      const sequenced = !timing.startsWith("unsequenced");
+      const joins = new Set<string>(),
+        jobs: (() => void)[] = [],
+        drafts: string[] = [],
+        states: string[] = [];
+      const notices: Record<string, unknown>[] = [];
+      const steps: unknown[] = [];
+      const notice = (type: string) =>
+        notices.push({ ...position(), type, why, path: "note", ...(sequenced && { sequence }) });
+      let release!: () => void;
+      const wait = new Promise<void>((done) => {
+        release = done;
+      });
+      const options: LiveOptions = {
+        path: "note",
+        window: "a",
+        text,
+        connected: () => true,
+        later: (job) => jobs.push(job),
+        async ask(route, body) {
+          const ok = (body: Record<string, unknown>) => ({ status: 200, body });
+          const id = String(body.window);
+          if (route === "join") {
+            joins.add(id);
+            return ok({ ...position(), text, saved: disk === text, why, ...(sequenced && { sequence }) });
+          }
+          if (route === "keep") {
+            drafts.push(String(body.text));
+            return ok({ kept: true });
+          }
+          if (route === "steps") {
+            const batch = body.steps as unknown[];
+            if (!batch.length)
+              return {
+                status: 409,
+                body: {
+                  version,
+                  steps: steps.map((step, i) => ({ version: i + 1, step, by: "a" })).slice(Number(body.version)),
+                },
+              };
+            steps.push(...batch);
+            text = writer.text;
+            return ok({ version: ++version });
+          }
+          if (route === "save") {
+            if (id === "b") {
+              why = undefined;
+              disk = text;
+              sequence++;
+              notice("live-saved");
+              return ok({ ...position(), saved: true });
+            }
+            why = version === 1 ? "old failure" : "new failure";
+            sequence++;
+            notice("live-held");
+            return ok({ ...position(), saved: false, why });
+          }
+          assert.equal(route, "leave");
+          if (body.flush && timing === "retry before failed receipt") {
+            const failed = { ...position(), saved: false, why };
+            // The writer retries while the refused leave response is still in flight.
+            disk = text;
+            why = undefined;
+            sequence++;
+            notice("live-saved");
+            await wait;
+            return ok(failed);
+          }
+          joins.delete(id);
+          if (!body.flush) {
+            await wait;
+            return ok({});
+          }
+          disk = text;
+          why = undefined;
+          sequence++;
+          notice("live-saved");
+          const receipt = { ...position(), saved: true };
+          await wait;
+          return ok(receipt);
+        },
+      };
+      const writer = new Editor(options),
+        reader = new Editor({ ...options, window: "b" });
+      async function tick() {
+        await turn();
+        for (const job of jobs.splice(0)) job();
+        await turn();
+      }
+      writer.start();
+      reader.start();
+      await tick();
+      writer.type("one ");
+      await tick();
+      reader.event({ ...position(), type: "live-steps", path: "note", from: 1, steps: [...steps] });
+      assert.deepEqual([reader.text, reader.progress.written, reader.pending], ["one red", 0, false]);
+      reader.subscribe((s) => states.push(s.head));
+      assert.equal((await writer.save()).saved, false);
+      if (timing === "save before leave") assert.equal((await reader.save()).saved, true);
+      const leaving = timing === "close" ? reader.close() : reader.part();
+      await turn();
+      assert.equal(disk, "one red");
+      assert.equal(joins.has("b"), timing === "retry before failed receipt");
+      const [held, saved] = notices;
+      if (timing !== "both late") reader.event(held);
+      if (timing === "both early" || timing === "retry before failed receipt") reader.event(saved);
+      if (newerFailure) {
+        writer.type("two ");
+        await tick();
+        assert.equal((await writer.save()).saved, false);
+      }
+      if (timing === "replacement" || timing === "new session") {
+        if (timing === "replacement") epoch++;
+        else session = "two";
+        version = 0;
+        text = disk = "replacement";
+      }
+      release();
+      await leaving;
+      if (timing === "both late" || timing === "duplicate") reader.event(held);
+      if (timing !== "lost notice" && timing !== "both early") reader.event(saved);
+      await tick();
+      assert.equal(reader.text, text);
+      if (newerFailure) {
+        assert.equal(joins.has("b"), true);
+        assert.equal(reader.status().why, "new failure");
+        assert.ok(!states.includes("saved"));
+        assert.deepEqual([reader.progress.written, reader.progress.version], [1, 2]);
+        disk = text;
+        why = undefined;
+        reader.event({ ...position(), path: "note", type: "live-saved", sequence: ++sequence });
+        await tick();
+      }
+      assert.equal(reader.status().head, "saved");
+      assert.equal(reader.status().why, undefined);
+      assert.equal(states.at(-1), "saved");
+      assert.equal(joins.has("b"), false);
+      assert.equal(reader.progress.written, version);
+      assert.equal(reader.text, disk);
+      if (timing === "close") {
+        reader.show();
+        await tick();
+        assert.equal(joins.has("b"), false, "closed readers cannot rejoin");
+      }
+      const fresh = new Editor({ ...options, window: "c", text: disk });
+      fresh.start();
+      await tick();
+      assert.equal(fresh.status().head, "saved");
+      assert.equal(fresh.text, disk);
+      assert.deepEqual(drafts, []);
+    });
