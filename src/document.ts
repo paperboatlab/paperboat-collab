@@ -205,7 +205,7 @@ export class DocumentSession<S, O> extends Session<Model<S, O>> {
       return null;
     }
   }
-  protected whole(snapshot: Theirs) {
+  protected whole(snapshot: Theirs, written = snapshot.version) {
     const base = this.adapter.read(snapshot.text);
     return {
       ...this.model,
@@ -214,14 +214,20 @@ export class DocumentSession<S, O> extends Session<Model<S, O>> {
       unconfirmed: [],
       epoch: snapshot.epoch,
       version: snapshot.version,
-      written: snapshot.version,
+      written,
     };
   }
-  protected resync(snapshot: Theirs, kept = 0) {
+  protected resync(snapshot: Theirs, kept = 0, reopened = false) {
+    // A catch-up snapshot can be newer than the join that started it. Its
+    // version describes the accepted graph, even if the writer is still busy.
+    const written =
+      !reopened && snapshot.epoch === this.model.epoch && snapshot.version >= this.version
+        ? this.model.written
+        : snapshot.version;
     // No operation history across an external replacement. Preserve an ambiguous
     // draft via the host recovery route instead of guessing at offsets in a new file.
     if (this.prefix(kept) !== snapshot.text) {
-      return { tr: this.whole(snapshot), lost: this.model.unconfirmed.length > kept ? this.text : null };
+      return { tr: this.whole(snapshot, written), lost: this.model.unconfirmed.length > kept ? this.text : null };
     }
     const tr = {
       ...this.model,
@@ -229,7 +235,7 @@ export class DocumentSession<S, O> extends Session<Model<S, O>> {
       unconfirmed: this.model.unconfirmed.slice(kept),
       epoch: snapshot.epoch,
       version: snapshot.version,
-      written: snapshot.version,
+      written,
     };
     return { tr, lost: null };
   }

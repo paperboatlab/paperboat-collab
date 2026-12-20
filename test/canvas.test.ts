@@ -242,11 +242,11 @@ test("a competing parameter is recoverable and Undo never replaces the peer's va
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
-async function wireFixture() {
+async function wireFixture(adapter = canvas) {
   const gain = (value: number): CanvasEdit => ({ op: { kind: "set", id: "e0", property: "gain", value } });
-  let server = canvas.apply(read(), gain(1), "peer"),
+  let server = adapter.apply(read(), gain(1), "peer"),
     version = 0,
-    disk = canvas.write(server);
+    disk = adapter.write(server);
   const jobs: (() => void)[] = [],
     kept: string[] = [];
   let allowKeep = false;
@@ -266,14 +266,14 @@ async function wireFixture() {
         }
         assert.equal(route, "steps");
         assert.equal(body.version, version);
-        const ops = (body.steps as unknown[]).map(canvas.decode);
-        assert.ok(canvas.applyBatch);
-        server = canvas.applyBatch(server, ops, "peer");
+        const ops = (body.steps as unknown[]).map(adapter.decode);
+        assert.ok(adapter.applyBatch);
+        server = adapter.applyBatch(server, ops, "peer");
         version += ops.length;
         return { status: 200, body: { version } };
       },
     },
-    canvas,
+    adapter,
   );
   client.start();
   await tick();
@@ -283,9 +283,9 @@ async function wireFixture() {
     gain,
     kept,
     deliver(change: CanvasEdit) {
-      server = canvas.apply(server, change, "peer");
+      server = adapter.apply(server, change, "peer");
       version++;
-      client.event({ ...event, type: "live-steps", from: version, version, steps: [canvas.encode(change)] });
+      client.event({ ...event, type: "live-steps", from: version, version, steps: [adapter.encode(change)] });
     },
     async persist() {
       allowKeep = true;
@@ -295,12 +295,12 @@ async function wireFixture() {
       }
       assert.equal(client.version, version);
       assert.equal(client.pending, false);
-      assert.equal(client.text, canvas.write(server));
-      disk = canvas.write(server);
+      assert.equal(client.text, adapter.write(server));
+      disk = adapter.write(server);
       client.event({ ...event, type: "live-saved", version });
       assert.equal(client.status().head, "saved");
-      const reopened = canvas.read(disk);
-      assert.equal(canvas.write(reopened), client.text);
+      const reopened = adapter.read(disk);
+      assert.equal(adapter.write(reopened), client.text);
       return reopened;
     },
   };
@@ -333,4 +333,71 @@ test("endpoint removal protects a pending wire property until its draft is durab
   const reopened = await persist();
   assert.equal(reopened.edges.has("e0"), false);
   assert.deepEqual(kept, [draft]);
+});
+
+for (const after of [false, true])
+  test(`node Undo ${after ? "after" : "before"} peer changes preserves surviving incident wires and new connections`, async () => {
+    const { client, deliver, persist, kept } = await wireFixture();
+    const peer = () => {
+      deliver({ op: { kind: "remove", id: "n0" } });
+      deliver({ op: { kind: "set", id: "n1", property: "x", value: 12 } });
+      deliver({ op: { kind: "set", id: "e1", property: "gain", value: 3 } });
+      deliver({ op: { kind: "connect", id: "back", from: "n2", to: "n1", properties: { label: "peer" } } });
+    };
+    client.edit({ op: { kind: "remove", id: "n1" } });
+    if (after) peer();
+    const restore = undo(client.state);
+    assert.ok(restore);
+    client.edit(restore);
+    if (!after) peer();
+    const reopened = await persist();
+    assert.equal(reopened.nodes.get("n1")?.x, 12);
+    assert.equal(reopened.nodes.has("n0"), false);
+    assert.equal(reopened.edges.has("e0"), false);
+    assert.equal(reopened.edges.get("e1")?.properties?.gain, 3);
+    assert.equal(reopened.edges.get("back")?.properties?.label, "peer");
+    assert.deepEqual(kept, []);
+  });
+
+for (const after of [false, true])
+  test(`occupied port ${after ? "before" : "after"} Undo rejects the invalid gesture without losing the accepted graph`, async () => {
+    const checked = createCanvasAdapter(
+      ({ edges }) => new Set(Array.from(edges.values(), (e) => e.to)).size === edges.size,
+    );
+    const { client, deliver, persist, kept } = await wireFixture(checked);
+    client.edit({ op: { kind: "remove", id: "n0" } });
+    await persist();
+    const restore = undo(client.state);
+    assert.ok(restore);
+    const occupy = () => deliver({ op: { kind: "connect", id: "peer", from: "n2", to: "n1" } });
+    if (after) {
+      occupy();
+      const before = client.text;
+      assert.throws(() => client.edit(restore), CanvasValidationError);
+      assert.equal(client.text, before);
+      assert.equal(client.pending, false);
+      assert.deepEqual(kept, []);
+    } else {
+      client.edit(restore);
+      const draft = client.text;
+      occupy();
+      await tick();
+      assert.deepEqual(kept, [draft]);
+    }
+    const reopened = await persist();
+    assert.equal(reopened.nodes.has("n0"), false);
+    assert.equal(reopened.edges.has("e0"), false);
+    assert.ok(reopened.edges.has("peer"));
+  });
+
+test("restoring both endpoints of a gesture adds an accepted peer wire exactly once", async () => {
+  const { client, deliver, persist, kept } = await wireFixture();
+  client.editBatch([{ op: { kind: "remove", id: "n0" } }, { op: { kind: "remove", id: "n1" } }]);
+  deliver({ op: { kind: "connect", id: "back", from: "n1", to: "n0" } });
+  const restore = undo(client.state);
+  assert.ok(restore);
+  client.edit(restore);
+  const reopened = await persist();
+  assert.deepEqual([...reopened.edges.keys()], ["back", "e0", "e1"]);
+  assert.deepEqual(kept, []);
 });

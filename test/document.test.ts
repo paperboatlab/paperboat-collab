@@ -21,11 +21,19 @@ const graph = JSON.stringify({
 const initial = JSON.stringify({ source: text, diagram: graph });
 const target = { workspace: "workspace", document: "design" };
 
+class ObservedSession extends DocumentSession<ReturnType<typeof adapter.read>, ReturnType<typeof adapter.decode>> {
+  get written() {
+    return this.live.written;
+  }
+}
+
 class Host {
   order = new OrderedSession<unknown>({ ...target, session: "first", allowed: () => true });
   state = adapter.read(initial);
   disk = initial;
   blocked = false;
+  beforeCatchUp?: () => void;
+  resyncs = 0;
   lose = "";
   offline = new Set<string>();
   recovery: string[] = [];
@@ -76,12 +84,23 @@ class Host {
       }
       if (route !== "steps") return reply(200, {});
       const request = JSON.parse(JSON.stringify(body)) as Batch<unknown>;
+      if (!request.steps.length) this.beforeCatchUp?.();
       const result = this.order.submit(scope, request, (steps) => {
         let next = this.state;
         for (const value of steps) next = adapter.apply(next, adapter.decode(value), "peer");
         this.state = next;
         return true;
       });
+      if (result.kind === "resync") {
+        this.resyncs++;
+        return reply(409, {
+          resync: true,
+          session,
+          epoch,
+          version: this.order.version,
+          text: adapter.write(this.state),
+        });
+      }
       if (result.kind === "behind") return reply(409, result);
       assert.ok(result.kind === "accepted");
       this.broadcast("live-steps", { from: result.from, steps: request.steps, by: id }, id);
@@ -92,7 +111,7 @@ class Host {
       }
       return reply(200, { version: result.version });
     };
-    const client = new DocumentSession(
+    const client = new ObservedSession(
       {
         window: id,
         path: target.document,
@@ -302,3 +321,125 @@ test("composed gestures undo together and a peer endpoint removal keeps the disp
   assert.equal(a.state.diagram.edges.size, 0);
   assert.equal(undoCanvas(a.state.diagram), null);
 });
+
+for (const timing of ["before", "after"] as const) {
+  for (const removeEndpoint of [false, true])
+    test(`node Undo ${timing} peer delivery preserves ${removeEndpoint ? "a removed endpoint" : "peer changes"} through reopen`, async () => {
+      const host = new Host(),
+        a = host.client("a"),
+        b = host.client("b");
+      await host.drain();
+      a.editBatch([
+        { part: "diagram", change: { op: { kind: "connect", id: "e", from: "a", to: "b", properties: { gain: 1 } } } },
+        { part: "diagram", change: { op: { kind: "set", id: "a", property: "obsolete", value: "old" } } },
+      ]);
+      await host.drain();
+      b.editBatch([
+        { part: "diagram", change: { op: { kind: "move", id: "a", dx: 5, dy: -2 } } },
+        { part: "diagram", change: { op: { kind: "rename", id: "a", name: "peer" } } },
+        { part: "diagram", change: { op: { kind: "set", id: "a", property: "gain", value: 7 } } },
+        { part: "diagram", change: { op: { kind: "unset", id: "a", property: "obsolete" } } },
+        { part: "diagram", change: { op: { kind: "set", id: "e", property: "gain", value: 3 } } },
+      ]);
+      if (removeEndpoint) b.edit({ part: "diagram", change: { op: { kind: "remove", id: "b" } } });
+      const expected = b.text;
+      a.edit({ part: "diagram", change: { op: { kind: "remove", id: "a" } } });
+      if (timing === "after") await host.drain();
+      const restore = undoCanvas(a.state.diagram);
+      assert.ok(restore);
+      a.edit({ part: "diagram", change: restore });
+      await host.drain();
+      assert.equal(a.text, expected);
+      assert.equal(adapter.write(host.state), expected);
+      assert.equal(b.text, expected);
+      assert.equal((await a.save()).saved, true);
+      const reopened = host.client("new");
+      await host.drain();
+      for (const client of [a, b, reopened]) {
+        assert.equal(client.version, host.order.version);
+        assert.equal(client.status().head, "saved");
+        assert.equal(client.text, host.disk);
+        assert.deepEqual(client.state.diagram.nodes.get("a"), {
+          id: "a",
+          name: "peer",
+          x: 5,
+          y: -2,
+          properties: { gain: 7 },
+        });
+        assert.equal(client.state.diagram.nodes.has("b"), !removeEndpoint);
+        assert.equal(client.state.diagram.edges.size, removeEndpoint ? 0 : 1);
+        if (!removeEndpoint) assert.equal(client.state.diagram.edges.get("e")?.properties?.gain, 3);
+      }
+      assert.deepEqual(host.recovery, []);
+    });
+}
+
+for (const same of [true, false])
+  for (const restart of [true, false])
+    test(`truncated catch-up with ${same ? "matching" : "changed"} contents stays unwritten until ${restart ? "restart and recovery" : "confirmed save"}`, async () => {
+      const host = new Host();
+      host.order = new OrderedSession({ ...target, session: "first", limit: 1, allowed: () => true });
+      const a = host.client("a");
+      await host.drain();
+      a.edit({ part: "diagram", change: { op: { kind: "rename", id: "a", name: "unwritten" } } });
+      await host.drain();
+      assert.equal(a.version, 1);
+      assert.equal(a.status().head, "saving");
+      const v1 = a.text;
+      const advance = (dx: number) => {
+        const step = { part: "diagram", change: { kind: "move", id: "b", dx, dy: 0 } };
+        const result = host.order.submit(
+          { ...target, window: "peer", actor: "peer" },
+          { session: "first", epoch: 1, version: host.order.version, steps: [step] },
+          () => {
+            host.state = adapter.apply(host.state, adapter.decode(step), "peer");
+            return true;
+          },
+        );
+        assert.equal(result.kind, "accepted");
+        return step;
+      };
+      advance(5); // missed v2, announced only by the head
+      host.beforeCatchUp = () => {
+        host.beforeCatchUp = undefined;
+        const step = advance(same ? -5 : 2); // v3 evicts v2 before the empty catch-up arrives
+        host.broadcast("live-steps", { from: 3, steps: [step] });
+      };
+      const heads: string[] = [];
+      a.subscribe((s) => heads.push(s.head));
+      host.broadcast("live-head", { saved: false });
+      await host.drain();
+      const draft = adapter.write(host.state);
+      assert.equal(host.resyncs, 1);
+      assert.equal(a.version, 3);
+      assert.equal(a.written, 0);
+      assert.equal(a.text, draft);
+      assert.equal(draft === v1, same);
+      assert.equal(host.disk, initial);
+      assert.equal(a.status().head, "saving");
+      assert.ok(!heads.includes("saved"));
+      if (restart) {
+        a.away();
+        host.order = new OrderedSession({ ...target, session: "next", limit: 1, allowed: () => true });
+        host.state = adapter.read(host.disk);
+        a.again();
+        await host.drain();
+        assert.deepEqual(host.recovery, [draft]);
+        assert.equal(a.text, initial);
+        a.edit({ part: "diagram", change: { op: { kind: "rename", id: "a", name: "restored" } } });
+        await host.drain();
+      } else {
+        a.event({ type: "live-saved", path: target.document, session: "first", epoch: 1, version: 1 });
+        assert.equal(a.status().head, "saving");
+        assert.equal(a.written, 1);
+        assert.deepEqual(host.recovery, []);
+      }
+      assert.equal((await a.save()).saved, true);
+      assert.equal(a.status().head, "saved");
+      assert.equal(host.disk, a.text);
+      assert.equal(a.written, a.version);
+      const reopened = host.client("new");
+      await host.drain();
+      assert.equal(reopened.text, host.disk);
+      assert.equal(reopened.status().head, "saved");
+    });
