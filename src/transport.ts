@@ -279,9 +279,25 @@ export abstract class Session<T> {
     void this.keepAgain();
   }
 
-  /** What the server says of this document (live-steps, live-resync, live-saved, live-held, live-gone). */
-  event(e: Record<string, unknown>) {
+  /** What the server says of this document (live-head, live-steps, live-resync, live-saved, live-held, live-gone). */
+  event(input: Record<string, unknown>) {
+    let e = input;
     if (this.ended || e.path !== this.path) return;
+    if (e.type === "live-head") {
+      const { epoch, version } = e;
+      if (typeof epoch !== "number" || typeof version !== "number") return;
+      const live = this.live;
+      // The writer's reply may still be on its way. Its own steps already
+      // check the base version, and a later head can catch any remaining gap.
+      if (live.unconfirmed.length) return;
+      // An empty interval at the server's head lets the shared session detect
+      // a gap with its usual session checks, even on a read-only window.
+      if (epoch > live.epoch || (epoch === live.epoch && version > live.version))
+        e = { ...e, type: "live-steps", from: version + 1, steps: [] };
+      else if (e.saved && epoch === live.epoch && version === live.version && version > live.written)
+        e = { ...e, type: "live-saved" };
+      else return;
+    }
     // A restart can reuse epoch and version numbers. Only the join identifies the new session.
     if (this.settling || this.restarting) return void this.early.push(e);
     if (!this.here || (e.session !== undefined && e.session !== this.session)) return;
