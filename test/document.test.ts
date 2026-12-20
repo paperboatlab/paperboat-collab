@@ -83,7 +83,7 @@ class Host {
         }
         this.disk = adapter.write(this.state);
         this.broadcast("live-saved", {});
-        return reply(200, { saved: true });
+        return reply(200, { session, epoch, version, saved: true });
       }
       if (route !== "steps") return reply(200, {});
       const request = JSON.parse(JSON.stringify(body)) as Batch<unknown>;
@@ -602,3 +602,43 @@ for (const kind of ["disconnect", "remove"] as const)
       assert.equal(b.text, initial);
       assert.deepEqual(host.recovery, []);
     });
+
+for (const kind of ["disconnect", "remove"] as const)
+  for (const sender of ["a", "b"] as const)
+    for (const first of ["a", "b"] as const)
+      for (const queued of [true, false])
+        test(`${sender} cancels hidden wire with ${kind}, ${queued ? "queued" : "committed"} before ${first} restores`, async () => {
+          const host = new Host(),
+            clients = { a: host.client("a"), b: host.client("b") };
+          await host.drain();
+          clients.a.edit({
+            part: "diagram",
+            change: { op: { kind: "connect", id: "e", from: "a", to: "b", properties: { label: "old" } } },
+          });
+          await host.drain();
+          for (const id of ["a", "b"] as const) {
+            clients[id].edit({ part: "diagram", change: { op: { kind: "remove", id } } });
+            await host.drain();
+          }
+          clients[sender].edit({ part: "diagram", change: { op: { kind, id: "e" } } });
+          if (!queued) await host.drain();
+          for (const id of [first, first === "a" ? "b" : "a"] as const) {
+            const client = clients[id],
+              change = undoCanvas(client.state.diagram);
+            assert.ok(change);
+            client.edit({ part: "diagram", change });
+            if (!queued) await host.drain();
+          }
+          await host.drain();
+          assert.equal((await clients.a.save()).saved, true);
+          assert.equal(host.disk, initial);
+          assert.equal(adapter.write(host.state), initial);
+          const fresh = host.client("new");
+          await host.drain();
+          for (const client of [clients.a, clients.b, fresh]) {
+            assert.equal(client.text, initial);
+            assert.equal(client.confirmedText, initial);
+            assert.equal(client.version, 6);
+          }
+          assert.deepEqual(host.recovery, []);
+        });

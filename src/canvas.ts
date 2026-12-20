@@ -78,9 +78,22 @@ function vertex(value: Vertex): Vertex {
   };
 }
 
+// Structural edits depend on both peers carrying deferred wires and
+// cancelling their own inverses. Reject older encoders before committing.
+export const CANVAS_WIRE_VERSION = 2;
+export class CanvasCompatibilityError extends RangeError {
+  constructor() {
+    super("Incompatible canvas wire version");
+    this.name = "CanvasCompatibilityError";
+  }
+}
+function needsWireVersion(op: CanvasOp) {
+  return op.kind === "remove" || op.kind === "disconnect" || op.kind === "add";
+}
 function decode(value: unknown): CanvasEdit {
-  const op = value as CanvasOp;
+  const op = value as CanvasOp & { wireVersion?: unknown };
   const key = id(op.id);
+  if (needsWireVersion(op) && op.wireVersion !== CANVAS_WIRE_VERSION) throw new CanvasCompatibilityError();
   switch (op.kind) {
     case "add":
       return {
@@ -354,6 +367,13 @@ function applyOne(state: Canvas, edit: CanvasEdit, origin: "local" | "peer", inv
       break;
   }
   if (origin === "local" && inverse) inverses.push(inverse);
+  // A local cancellation of an already hidden wire has no inverse and
+  // receives no sender echo. Remove it from stored and in-progress gestures.
+  const cancel = origin === "local" && !node && !wire && (op.kind === "disconnect" || op.kind === "remove");
+  const withoutWire = (item: CanvasOp) => (item.kind === "add" ? restore(item, op) : item);
+  if (cancel) {
+    for (let i = 0; i < inverses.length; i++) inverses[i] = withoutWire(inverses[i]);
+  }
   // Never leave half of a dependent gesture on the Undo stack.
   const history =
     origin === "peer"
@@ -362,7 +382,9 @@ function applyOne(state: Canvas, edit: CanvasEdit, origin: "local" | "peer", inv
             group.every((item) => safe(item, op) && !(state.edges.has(item.id) && !edges.has(item.id))),
           )
           .map((group) => group.map((item) => restore(item, op, edit.detachedBy)))
-      : state.history;
+      : cancel
+        ? state.history.map((group) => group.map(withoutWire))
+        : state.history;
   return { nodes, edges, history, selection: mapSelection(state.selection, { nodes, edges }) };
 }
 
@@ -410,7 +432,7 @@ export function createCanvasAdapter(validate?: CanvasValidator): Adapter<Canvas,
     expand,
     encode(edit) {
       if (edit.rest) throw new RangeError("Expand the gesture before encoding");
-      return edit.op;
+      return needsWireVersion(edit.op) ? { ...edit.op, wireVersion: CANVAS_WIRE_VERSION } : edit.op;
     },
     apply(state, edit, origin) {
       return applyBatch(state, [edit], origin);

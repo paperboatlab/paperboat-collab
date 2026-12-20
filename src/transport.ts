@@ -1,6 +1,6 @@
 // A window's side of an ordered document session. Editor states own the pending
 // prefix and its inverses. This class owns the stream, requests and recovery.
-import type { Entry, Receipt } from "./core.js";
+import { matchesPosition, type Entry, type Receipt } from "./core.js";
 
 export type Theirs = { epoch: number; version: number; text: string; doc?: unknown };
 export type Progress = {
@@ -146,6 +146,8 @@ export abstract class Session<T> {
   /** The server has this window in the document. */
   private here = false;
   private leaving: Promise<void> | undefined;
+  // A refused flush must not immediately repeat on every unsaved join.
+  private awaitingWrite = false;
   private readonly heard = new Set<(status: LiveStatus) => void>();
   protected readonly watched = new Set<(text: string) => void>();
   private last: LiveStatus | undefined;
@@ -173,6 +175,7 @@ export abstract class Session<T> {
   show() {
     if (this.ended) return;
     this.parked = false;
+    this.awaitingWrite = false;
     this.start();
   }
 
@@ -202,15 +205,30 @@ export abstract class Session<T> {
     // words that couldn't be sent keep the window in the document until they are (after())
     if (this.pending || this.held || this.restarting) return; // still need to hear when a failed write succeeds
     const before = this.writeEvent,
-      { epoch, version } = this.live;
+      session = this.session,
+      { epoch, version } = this.live,
+      flush = !this.sealed && version !== this.live.written;
     try {
       const reply = await this.ask("leave", {
         window: this.window,
         path: this.path,
-        session: this.session,
-        flush: !this.sealed && this.live.version !== this.live.written,
+        session,
+        flush,
+        ...(flush && { epoch, version }),
       });
-      if (this.live.epoch !== epoch) return;
+      if (this.ended || this.live.epoch !== epoch || this.session !== session) return;
+      if (
+        reply.status !== 200 ||
+        (flush &&
+          (!matchesPosition({ session, epoch, version }, reply.body) ||
+            typeof reply.body?.saved !== "boolean" ||
+            this.live.version !== version))
+      ) {
+        this.awaitingWrite = true;
+        // join() waits for this leave to finish.
+        void this.settle();
+        return;
+      }
       if (reply.status === 200 && reply.body?.saved === false) {
         // A failed flush leaves the window subscribed to the writer's retry.
         if (before === this.writeEvent) this.held = typeof reply.body.why === "string" ? reply.body.why : "held";
@@ -218,11 +236,14 @@ export abstract class Session<T> {
         return;
       }
       this.here = false;
-      if (reply.status === 200 && reply.body?.saved === true && before === this.writeEvent)
-        this.set({ written: version });
+      this.awaitingWrite = false;
+      if (flush && reply.body?.saved === true && before === this.writeEvent) this.set({ written: version });
     } catch {
-      // The server lets the window go when the stream closes. A lost reply is not proof of a write.
-      this.here = false;
+      // A lost flush may have committed. Rejoin before considering it closed.
+      if (flush) {
+        this.awaitingWrite = true;
+        this.away();
+      } else this.here = false;
     }
   }
 
@@ -393,8 +414,15 @@ export abstract class Session<T> {
       session = this.session,
       { epoch, version } = this.live;
     try {
-      const r = await this.ask("save", { window: this.window, path: this.path, session });
+      const r = await this.ask("save", { window: this.window, path: this.path, session, epoch, version });
       if (session !== this.session || this.live.epoch !== epoch || this.ended) return { saved: false };
+      if (
+        r.status === 409 ||
+        (r.status === 200 && r.body?.saved !== false && !matchesPosition({ session, epoch, version }, r.body))
+      ) {
+        await this.settle();
+        return { saved: false };
+      }
       const saved = r.status === 200 && r.body?.saved === true,
         why = typeof r.body?.why === "string" ? r.body.why : undefined;
       if (before === this.writeEvent && this.live.epoch === epoch) {
@@ -406,7 +434,7 @@ export abstract class Session<T> {
           this.after();
         }
       }
-      return { saved, ...(why ? { why } : {}) };
+      return { saved: saved && this.live.version === version && !this.pending && !this.held, ...(why ? { why } : {}) };
     } catch {
       this.away();
       return { saved: false };
@@ -422,7 +450,8 @@ export abstract class Session<T> {
           if (!this.joined && !this.parked) await this.settle();
           this.parked = true;
           await this.leave();
-          if (this.pending || this.held || this.restarting || this.live.version > this.live.written) return;
+          if (this.here || this.pending || this.held || this.restarting || this.live.version > this.live.written)
+            return;
         }
         this.ended = true;
         if (!this.here) return;
@@ -738,6 +767,7 @@ export abstract class Session<T> {
     // a document that no longer shows, with nothing left to send: the window leaves it
     if (
       this.parked &&
+      (!this.awaitingWrite || this.live.version === this.live.written) &&
       this.here &&
       this.connected() &&
       !this.settling &&

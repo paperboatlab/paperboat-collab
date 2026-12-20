@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DocumentSession } from "@paperboatlab/collab/session";
-import { canvas, CanvasValidationError, createCanvasAdapter, undo, type CanvasEdit } from "@paperboatlab/collab/canvas";
+import {
+  CANVAS_WIRE_VERSION,
+  CanvasCompatibilityError,
+  canvas,
+  CanvasValidationError,
+  createCanvasAdapter,
+  undo,
+  type CanvasEdit,
+} from "@paperboatlab/collab/canvas";
 
 const graph = (count: number) => ({
   nodes: Array.from({ length: count }, (_, i) => ({ id: `n${i}`, x: i, y: i % 13, name: `Block ${i}` })),
@@ -474,7 +482,7 @@ for (const queued of [true, false])
 
 test("a deferred connection must be unique and point to a missing opposite endpoint", () => {
   const state = canvas.apply(read(), { op: { kind: "remove", id: "n0" } }, "peer");
-  const add = { kind: "add", ...graph(3).nodes[0] };
+  const add = { kind: "add", ...graph(3).nodes[0], wireVersion: CANVAS_WIRE_VERSION };
   const wire = { id: "lost", from: "n0", to: "missing" };
   for (const deferred of [
     [wire, wire],
@@ -491,3 +499,38 @@ test("a deferred connection must be unique and point to a missing opposite endpo
   assert.equal(accepted.edges.has("lost"), false);
   assert.ok(!canvas.write(accepted).includes("lost"));
 });
+
+test("older structural edits cannot commit a restoration missing deferred wires", () => {
+  // The earlier encoder removed the unknown deferred field and sent an empty edge list.
+  const legacy = [
+    { kind: "add", ...graph(3).nodes[1], edges: [] },
+    { kind: "remove", id: "n1" },
+    { kind: "disconnect", id: "e0" },
+  ];
+  for (const delta of legacy) {
+    assert.throws(() => canvas.decode(delta), CanvasCompatibilityError);
+    assert.throws(() => canvas.decode({ ...delta, wireVersion: 1 }), CanvasCompatibilityError);
+    assert.equal(canvas.decode({ ...delta, wireVersion: CANVAS_WIRE_VERSION }).op.kind, delta.kind);
+  }
+});
+
+for (const kind of ["disconnect", "remove"] as const)
+  test(`local ${kind} cancels a hidden connection even when its old port is taken`, async () => {
+    const checked = createCanvasAdapter(
+      ({ edges }) => new Set(Array.from(edges.values(), (e) => e.to)).size === edges.size,
+    );
+    const { client, deliver, persist, kept } = await wireFixture(checked);
+    client.edit({ op: { kind: "remove", id: "n0" } });
+    await persist();
+    deliver({ op: { kind: "remove", id: "n1" } });
+    client.edit({ op: { kind, id: "e0" } });
+    deliver({ op: { kind: "add", ...graph(3).nodes[1], edges: [graph(3).edges[1]] } });
+    deliver({ op: { kind: "connect", id: "other", from: "n2", to: "n1" } });
+    const inverse = undo(client.state);
+    assert.ok(inverse);
+    client.edit(inverse);
+    const reopened = await persist();
+    assert.ok(reopened.nodes.has("n0"));
+    assert.deepEqual([...reopened.edges.keys()], ["e1", "other"]);
+    assert.deepEqual(kept, []);
+  });

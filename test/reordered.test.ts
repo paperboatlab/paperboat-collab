@@ -82,9 +82,9 @@ for (const Editor of [Rich, CodeEditor])
           }
           if (route === "save" || route === "leave") {
             if (route === "leave" && !body.flush) return ok({});
-            if (blocked) return ok({ saved: false, why: "full" });
+            if (blocked) return ok({ ...snapshot(), saved: false, why: "full" });
             disk = text;
-            return ok({ saved: true });
+            return ok({ ...snapshot(), saved: true });
           }
           assert.equal(route, "steps");
           requests.push(Number(body.version));
@@ -274,9 +274,9 @@ for (const Editor of [Rich, CodeEditor])
             flushes.push(body.flush);
             if (!body.flush) return ok({});
           } else assert.equal(route, "save");
-          if (blocked) return ok({ saved: false, why: "full" });
+          if (blocked) return ok({ ...snapshot(), saved: false, why: "full" });
           disk = text;
-          return ok({ saved: true });
+          return ok({ ...snapshot(), saved: true });
         },
       };
       const a = new Editor(options);
@@ -347,3 +347,125 @@ for (const Editor of [Rich, CodeEditor])
       assert.equal(fresh.text, disk);
       assert.equal(fresh.status().head, "saved");
     });
+
+for (const Editor of [Rich, CodeEditor])
+  for (const route of ["save", "leave"] as const)
+    for (const fault of [
+      "before",
+      "during",
+      "missing",
+      "session",
+      "epoch",
+      "version",
+      "delayed",
+      "failure",
+      "restart",
+    ] as const)
+      test(`${Editor.name} checks ${route} confirmation: ${fault}`, async () => {
+        const jobs: (() => void)[] = [],
+          recovery: string[] = [],
+          stale: string[] = [],
+          requests: Record<string, unknown>[] = [];
+        let session = "one",
+          epoch = 1,
+          version = 0,
+          disk = "red",
+          text = disk,
+          joins = 0;
+        const position = () => ({ session, epoch, version });
+        let release!: () => void;
+        const delay = new Promise<void>((done) => {
+          release = done;
+        });
+        function reset() {
+          recovery.push(text);
+          epoch++;
+          version = 0;
+          text = disk = "replacement";
+        }
+        const options: LiveOptions = {
+          path: "note",
+          window: "a",
+          text,
+          connected: () => true,
+          later: (job) => jobs.push(job),
+          async ask(name, body) {
+            const ok = (body: Record<string, unknown>) => ({ status: 200, body });
+            if (name === "join") {
+              joins++;
+              return ok({ ...position(), text, saved: text === disk });
+            }
+            if (name === "steps") {
+              text = "draft red";
+              return ok({ version: ++version });
+            }
+            if (name === "keep") {
+              recovery.push(String(body.text));
+              return ok({ kept: true });
+            }
+            if (name === "leave" && !body.flush) return ok({});
+            requests.push(body);
+            const observed = position();
+            if (requests.length === 1) {
+              if (fault === "during") reset();
+              if (fault === "before" || fault === "during") return { status: 409, body: { join: true } };
+              if (fault === "failure") return ok({ ...observed, saved: false, why: "full" });
+              if (fault === "missing") return ok({ saved: true });
+              if (fault === "restart") {
+                session = "two";
+                version = 0;
+                text = disk;
+                return { status: 409, body: { join: true } };
+              }
+              if (fault === "delayed") await delay;
+              else return ok({ ...observed, [fault]: fault === "session" ? "different" : 0, saved: true });
+            } else disk = text;
+            return ok({ ...observed, saved: true });
+          },
+        };
+        const a = new Editor(options);
+        a.start();
+        await turn();
+        a.type("draft ");
+        for (const job of jobs.splice(0)) job();
+        await turn();
+        assert.equal(a.pending, false);
+        assert.equal(a.progress.version, 1);
+        assert.equal(a.progress.written, 0);
+        const expected = position();
+        a.subscribe((s) => {
+          if (s.head === "saved" && a.text !== disk) stale.push(a.text);
+        });
+        if (fault === "before") reset();
+        const writing = route === "save" ? a.save() : a.part();
+        if (fault === "delayed") {
+          await turn();
+          reset();
+          a.event({ ...position(), text, path: "note", type: "live-resync" });
+          release();
+        }
+        const result = await writing;
+        await turn();
+        if (route === "save") assert.equal(result?.saved, false);
+        assert.deepEqual(stale, []);
+        assert.equal(requests.length, 1);
+        const { session: sent, epoch: generation, version: base } = requests[0];
+        assert.deepEqual({ session: sent, epoch: generation, version: base }, expected);
+        if (fault === "before" || fault === "during" || fault === "delayed" || fault === "restart") {
+          assert.deepEqual(recovery, ["draft red"]);
+          assert.equal(a.text, disk);
+          assert.equal(a.progress.version, 0);
+        } else {
+          if (fault === "failure") assert.equal(a.status().head, "not saved");
+          else assert.ok(joins >= 2);
+          assert.equal(a.progress.written, 0);
+          assert.equal(disk, "red");
+          assert.equal((await a.save()).saved, true);
+          assert.equal(disk, "draft red");
+        }
+        const fresh = new Editor({ ...options, window: "new", text: disk });
+        fresh.start();
+        await turn();
+        assert.equal(fresh.status().head, "saved");
+        assert.equal(fresh.text, disk);
+      });
