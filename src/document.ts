@@ -8,12 +8,14 @@ export interface Adapter<S, O> {
   decode(json: unknown): O;
   encode(op: O): unknown;
   localOnly?(op: O): boolean;
+  /** A local command can enqueue several ordinary deltas in one request. */
+  expand?(op: O): readonly O[];
   apply(state: S, op: O, origin: "local" | "peer"): S;
   /** Apply one accepted batch atomically, running host validation once on its final candidate. */
   applyBatch?(state: S, ops: readonly O[], origin: "local" | "peer"): S;
   /** A superseded operation needs a recoverable draft before its replacement can be called saved. */
   superseded?(local: O, mapped: O): boolean;
-  rebase(local: O, peer: O): [O, O];
+  rebase(local: O, peer: O, previous?: S): [O, O];
 }
 
 function applyBatch<S, O>(adapter: Adapter<S, O>, state: S, ops: readonly O[], origin: "local" | "peer") {
@@ -52,6 +54,14 @@ export function compose<A extends Parts>(parts: A): Adapter<States<A>, Edit<A>> 
     localOnly({ part, change }) {
       return adapter(part).localOnly?.(change) ?? false;
     },
+    expand(edit) {
+      const { part, change } = edit;
+      return (
+        adapter(part)
+          .expand?.(change)
+          .map((change) => ({ part, change }) as Edit<A>) ?? [edit]
+      );
+    },
     encode({ part, change }) {
       return { part, change: adapter(part).encode(change) };
     },
@@ -75,9 +85,9 @@ export function compose<A extends Parts>(parts: A): Adapter<States<A>, Edit<A>> 
     superseded(local, mapped) {
       return adapter(local.part).superseded?.(local.change, mapped.change) ?? false;
     },
-    rebase(local, peer) {
+    rebase(local, peer, previous) {
       if (local.part !== peer.part) return [local, peer];
-      const [a, b] = adapter(local.part).rebase(local.change, peer.change);
+      const [a, b] = adapter(local.part).rebase(local.change, peer.change, previous?.[local.part]);
       return [
         { ...local, change: a },
         { ...peer, change: b },
@@ -115,7 +125,9 @@ export class DocumentSession<S, O> extends Session<Model<S, O>> {
   /** A gesture and its dependent changes must fit one request, including after a reconnect. */
   editBatch(changes: readonly O[]) {
     if (!changes.length) return;
-    const pending = changes.filter((change) => !this.adapter.localOnly?.(change));
+    const pending = changes
+      .filter((change) => !this.adapter.localOnly?.(change))
+      .flatMap((change) => this.adapter.expand?.(change) ?? [change]);
     if (pending.length > STEPS) throw new RangeError("Batch exceeds the step limit");
     const current = applyBatch(this.adapter, this.state, changes, "local");
     this.model = {
@@ -168,7 +180,7 @@ export class DocumentSession<S, O> extends Session<Model<S, O>> {
       let lost: string | null = null;
       for (let peer of decoded) {
         unconfirmed = unconfirmed.map(({ change, end }) => {
-          const [next, mapped] = this.adapter.rebase(change, peer);
+          const [next, mapped] = this.adapter.rebase(change, peer, this.model.base);
           if (this.adapter.superseded?.(change, next)) lost ??= this.text;
           peer = mapped;
           return { change: next, end };

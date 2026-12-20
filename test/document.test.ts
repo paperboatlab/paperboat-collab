@@ -238,3 +238,67 @@ test("code selections retain direction and files retain their last line", () => 
   assert.deepEqual(mapSelection({ anchor: 2, head: 2 }, insertion), { anchor: 5, head: 5 });
   for (const input of ["a", "a\n", "\ufeffa\r\nb", "a\rb\r"]) assert.equal(source.write(source.read(input)), input);
 });
+
+for (const after of [false, true])
+  test(`two windows converge when a wire is restored ${after ? "after" : "before"} a peer removes its property`, async () => {
+    const host = new Host(),
+      a = host.client("a"),
+      b = host.client("b");
+    await host.drain();
+    a.edit({
+      part: "diagram",
+      change: { op: { kind: "connect", id: "e", from: "a", to: "b", properties: { gain: 1, color: "blue" } } },
+    });
+    await host.drain();
+    // Queue B first so its change reaches the server ahead of A's optimistic disconnect.
+    b.edit({ part: "diagram", change: { op: { kind: "unset", id: "e", property: "gain" } } });
+    a.edit({ part: "diagram", change: { op: { kind: "disconnect", id: "e" } } });
+    if (after) {
+      await host.drain();
+      assert.equal(a.state.diagram.edges.has("e"), false);
+    }
+    const inverse = undoCanvas(a.state.diagram);
+    assert.ok(inverse);
+    a.edit({ part: "diagram", change: inverse });
+    await host.drain();
+    assert.equal((await a.save()).saved, true);
+    const reopened = host.client("c");
+    await host.drain();
+    for (const client of [a, b, reopened]) {
+      assert.equal(client.status().head, "saved");
+      assert.equal(client.version, 4);
+      assert.deepEqual(client.state.diagram.edges.get("e")?.properties, { color: "blue" });
+      assert.equal(client.text, host.disk);
+    }
+    assert.deepEqual(host.recovery, []);
+  });
+
+test("composed gestures undo together and a peer endpoint removal keeps the displaced wire draft", async () => {
+  const host = new Host(),
+    a = host.client("a"),
+    b = host.client("b");
+  await host.drain();
+  a.editBatch([
+    { part: "diagram", change: { op: { kind: "rename", id: "a", name: "rate" } } },
+    { part: "diagram", change: { op: { kind: "set", id: "b", property: "ref", value: "rate" } } },
+  ]);
+  await host.drain();
+  const inverse = undoCanvas(a.state.diagram);
+  assert.ok(inverse);
+  a.edit({ part: "diagram", change: inverse });
+  await host.drain();
+  assert.equal(a.text, initial);
+  assert.equal(b.text, initial);
+  a.edit({ part: "diagram", change: { op: { kind: "connect", id: "e", from: "a", to: "b" } } });
+  await host.drain();
+  b.edit({ part: "diagram", change: { op: { kind: "remove", id: "b" } } });
+  a.edit({ part: "diagram", change: { op: { kind: "set", id: "e", property: "gain", value: 5 } } });
+  const draft = a.text;
+  await host.drain();
+  assert.deepEqual(host.recovery, [draft]);
+  assert.equal((await b.save()).saved, true);
+  assert.equal(a.text, host.disk);
+  assert.equal(b.text, host.disk);
+  assert.equal(a.state.diagram.edges.size, 0);
+  assert.equal(undoCanvas(a.state.diagram), null);
+});

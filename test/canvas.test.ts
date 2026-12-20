@@ -158,6 +158,11 @@ test("host binding and port checks see a complete rename, including at the wire 
         if (route === "join") return { status: 200, body: { session: "s", epoch: 1, version: 0, text, saved: true } };
         assert.equal(route, "steps");
         const ops = (b.steps as unknown[]).map(checked.decode);
+        if (sent.length === 2)
+          assert.deepEqual(
+            ops.map((edit) => edit.op.kind),
+            ["set", "rename"],
+          );
         sent.push(ops.length);
         assert.ok(checked.applyBatch);
         server = checked.applyBatch(server, ops, "peer");
@@ -181,6 +186,19 @@ test("host binding and port checks see a complete rename, including at the wire 
   assert.deepEqual(sent, [999, 2]);
   assert.equal(client.version, 1001);
   assert.equal(checked.write(server), client.text);
+  const inverse = undo(client.state);
+  assert.ok(inverse);
+  client.edit(inverse);
+  assert.equal(client.state.nodes.get("n0")?.name, "Block 0");
+  assert.equal(client.state.nodes.get("n1")?.properties?.ref, "Block 0");
+  for (const run of jobs.splice(0)) run();
+  await tick();
+  assert.deepEqual(sent, [999, 2, 2]);
+  assert.equal(client.version, 1003);
+  assert.equal(client.text, checked.write(server));
+  client.event({ type: "live-saved", path: "flow", session: "s", epoch: 1, version: 1003 });
+  assert.equal(client.status().head, "saved");
+  assert.equal(checked.write(checked.read(checked.write(server))), client.text);
 });
 
 test("a competing parameter is recoverable and Undo never replaces the peer's value", async () => {
@@ -220,4 +238,99 @@ test("a competing parameter is recoverable and Undo never replaces the peer's va
   assert.deepEqual(kept, [draft]);
   assert.equal(client.state.nodes.get("n0")?.properties?.gain, 9);
   assert.equal(undo(client.state), null);
+});
+
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+async function wireFixture() {
+  const gain = (value: number): CanvasEdit => ({ op: { kind: "set", id: "e0", property: "gain", value } });
+  let server = canvas.apply(read(), gain(1), "peer"),
+    version = 0,
+    disk = canvas.write(server);
+  const jobs: (() => void)[] = [],
+    kept: string[] = [];
+  let allowKeep = false;
+  const client = new DocumentSession(
+    {
+      path: "flow",
+      window: "local",
+      text: disk,
+      connected: () => true,
+      later: (job) => jobs.push(job),
+      async ask(route, body) {
+        if (route === "join")
+          return { status: 200, body: { session: "s", epoch: 1, version, text: disk, saved: true } };
+        if (route === "keep") {
+          if (allowKeep) kept.push(String(body.text));
+          return { status: 200, body: { kept: allowKeep } };
+        }
+        assert.equal(route, "steps");
+        assert.equal(body.version, version);
+        const ops = (body.steps as unknown[]).map(canvas.decode);
+        assert.ok(canvas.applyBatch);
+        server = canvas.applyBatch(server, ops, "peer");
+        version += ops.length;
+        return { status: 200, body: { version } };
+      },
+    },
+    canvas,
+  );
+  client.start();
+  await tick();
+  const event = { session: "s", epoch: 1, path: "flow" };
+  return {
+    client,
+    gain,
+    kept,
+    deliver(change: CanvasEdit) {
+      server = canvas.apply(server, change, "peer");
+      version++;
+      client.event({ ...event, type: "live-steps", from: version, version, steps: [canvas.encode(change)] });
+    },
+    async persist() {
+      allowKeep = true;
+      for (let i = 0; i < 3; i++) {
+        for (const run of jobs.splice(0)) run();
+        await tick();
+      }
+      assert.equal(client.version, version);
+      assert.equal(client.pending, false);
+      assert.equal(client.text, canvas.write(server));
+      disk = canvas.write(server);
+      client.event({ ...event, type: "live-saved", version });
+      assert.equal(client.status().head, "saved");
+      const reopened = canvas.read(disk);
+      assert.equal(canvas.write(reopened), client.text);
+      return reopened;
+    },
+  };
+}
+
+for (const after of [false, true])
+  test(`disconnect and Undo ${after ? "after" : "before"} a peer wire edit preserve its accepted value`, async () => {
+    const { client, deliver, gain, persist, kept } = await wireFixture();
+    client.edit({ op: { kind: "disconnect", id: "e0" } });
+    if (after) deliver(gain(2));
+    const inverse = undo(client.state);
+    assert.ok(inverse);
+    client.edit(inverse);
+    if (!after) deliver(gain(2));
+    assert.equal(client.state.edges.get("e0")?.properties?.gain, 2);
+    const reopened = await persist();
+    assert.equal(reopened.edges.get("e0")?.properties?.gain, 2);
+    assert.deepEqual(kept, []);
+  });
+
+test("endpoint removal protects a pending wire property until its draft is durable", async () => {
+  const { client, deliver, gain, persist, kept } = await wireFixture();
+  client.edit(gain(7));
+  const draft = client.text;
+  deliver({ op: { kind: "remove", id: "n0" } });
+  await tick();
+  assert.equal(client.status().head, "not saved");
+  assert.equal(undo(client.state), null);
+  assert.deepEqual(kept, []);
+  const reopened = await persist();
+  assert.equal(reopened.edges.has("e0"), false);
+  assert.deepEqual(kept, [draft]);
 });

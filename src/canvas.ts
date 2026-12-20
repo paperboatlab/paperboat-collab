@@ -12,12 +12,12 @@ export type CanvasOp =
   | { kind: "unset"; id: string; property: string }
   | { kind: "remove"; id: string }
   | { kind: "skip"; id: string };
-export type CanvasEdit = { op: CanvasOp; undo?: true };
+export type CanvasEdit = { op: CanvasOp; undo?: true; rest?: readonly CanvasOp[] };
 export type Canvas = {
   nodes: ReadonlyMap<string, Vertex>;
   edges: ReadonlyMap<string, Edge>;
   selection: readonly string[];
-  history: readonly CanvasOp[];
+  history: readonly (readonly CanvasOp[])[];
 };
 
 const ID_MAX = 128;
@@ -121,8 +121,10 @@ export function mapSelection(ids: readonly string[], state: Pick<Canvas, "nodes"
 
 /** The inverse is computed against local state, never accepted as an undo command from a peer. */
 export function undo(state: Canvas): CanvasEdit | null {
-  const op = state.history.at(-1);
-  return op ? { op, undo: true } : null;
+  const gesture = state.history.at(-1);
+  if (!gesture) return null;
+  const [op, ...rest] = gesture;
+  return { op, undo: true, ...(rest.length && { rest }) };
 }
 
 // A peer can take ownership of a field or depend on a node we created.
@@ -151,7 +153,35 @@ function safe(inverse: CanvasOp, peer: CanvasOp) {
   if (peer.kind === "remove" || inverse.kind === "remove" || inverse.kind === "add") return false;
   return !(field(peer) && field(peer) === field(inverse));
 }
-function applyOne(state: Canvas, edit: CanvasEdit, origin: "local" | "peer"): Canvas {
+// Gesture inverses are expanded only at the adapter boundary. Each wire
+// operation remains a plain delta and can be transformed independently.
+function expand(edit: CanvasEdit): readonly CanvasEdit[] {
+  return edit.rest ? [edit.op, ...edit.rest].map((op) => ({ op, undo: true })) : [edit];
+}
+
+function restoreWire(wire: Edge, peer: CanvasOp): Edge {
+  if (wire.id !== peer.id || (peer.kind !== "set" && peer.kind !== "unset")) return wire;
+  const props = { ...wire.properties };
+  if (peer.kind === "set") props[peer.property] = peer.value;
+  else delete props[peer.property];
+  return edge({ id: wire.id, from: wire.from, to: wire.to, ...(Object.keys(props).length && { properties: props }) });
+}
+
+// A locally removed wire can still be edited on the accepted graph. Transform
+// both an inverse in history and a reconnect already waiting for submission.
+function restore(op: CanvasOp, peer: CanvasOp): CanvasOp {
+  if (op.kind === "connect") return { kind: "connect", ...restoreWire(op, peer) };
+  if (op.kind === "add" && op.edges)
+    return {
+      ...op,
+      edges: op.edges
+        .filter((e) => !(e.id === peer.id && (peer.kind === "disconnect" || peer.kind === "remove")))
+        .map((e) => restoreWire(e, peer)),
+    };
+  return op;
+}
+
+function applyOne(state: Canvas, edit: CanvasEdit, origin: "local" | "peer", inverses: CanvasOp[]): Canvas {
   const { op } = edit;
   const nodes = new Map(state.nodes),
     edges = new Map(state.edges),
@@ -257,24 +287,32 @@ function applyOne(state: Canvas, edit: CanvasEdit, origin: "local" | "peer"): Ca
     case "skip":
       break;
   }
+  if (origin === "local" && inverse) inverses.push(inverse);
+  // Never leave half of a dependent gesture on the Undo stack.
   const history =
     origin === "peer"
-      ? state.history.filter(
-          (item) => safe(item, op) && !(item.kind === "remove" && state.edges.has(item.id) && !edges.has(item.id)),
-        )
-      : edit.undo
-        ? state.history.slice(0, -1)
-        : inverse
-          ? [...state.history, inverse]
-          : state.history;
+      ? state.history
+          .filter((group) =>
+            group.every((item) => safe(item, op) && !(state.edges.has(item.id) && !edges.has(item.id))),
+          )
+          .map((group) => group.map((item) => restore(item, op)))
+      : state.history;
   return { nodes, edges, history, selection: mapSelection(state.selection, { nodes, edges }) };
 }
 
 export function createCanvasAdapter(validate?: CanvasValidator): Adapter<Canvas, CanvasEdit> {
   function applyBatch(state: Canvas, edits: readonly CanvasEdit[], origin: "local" | "peer"): Canvas {
     if (!edits.length) return state;
-    const candidate = edits.reduce((next, edit) => applyOne(next, edit, origin), state);
-    if (validate?.(candidate, state, edits, origin) === false) throw new CanvasValidationError();
+    const inverses: CanvasOp[] = [];
+    const ops = origin === "local" ? edits.flatMap(expand) : edits;
+    let candidate = ops.reduce((next, edit) => applyOne(next, edit, origin, inverses), state);
+    if (origin === "local") {
+      const undoCount = edits.filter((edit) => edit.undo).length;
+      if (undoCount && edits.length !== 1) throw new RangeError("Undo is a separate gesture");
+      if (undoCount) candidate = { ...candidate, history: state.history.slice(0, -1) };
+      else if (inverses.length) candidate = { ...candidate, history: [...state.history, inverses.reverse()] };
+    }
+    if (validate?.(candidate, state, ops, origin) === false) throw new CanvasValidationError();
     return candidate;
   }
   return {
@@ -303,7 +341,9 @@ export function createCanvasAdapter(validate?: CanvasValidator): Adapter<Canvas,
       return JSON.stringify({ nodes: ordered(state.nodes.values()), edges: ordered(state.edges.values()) });
     },
     decode,
+    expand,
     encode(edit) {
+      if (edit.rest) throw new RangeError("Expand the gesture before encoding");
       return edit.op;
     },
     apply(state, edit, origin) {
@@ -313,16 +353,20 @@ export function createCanvasAdapter(validate?: CanvasValidator): Adapter<Canvas,
     superseded(local, mapped) {
       return local.op.kind !== "skip" && mapped.op.kind === "skip";
     },
-    rebase(local, peer) {
+    rebase(local, peer, previous) {
       // Relative moves commute. For one stable object's property, the first accepted write wins.
       // A peer deletion makes edits to the target or new wires into it inert.
       const a = local.op,
         b = peer.op,
         sameProperty = a.id === b.id && !!field(a) && field(a) === field(b),
         sameAdd = a.id === b.id && a.kind === "add" && b.kind === "add",
-        staleTarget = a.id === b.id && (b.kind === "remove" || b.kind === "disconnect");
+        wire = previous?.edges.get(a.id),
+        staleTarget =
+          (a.id === b.id && (b.kind === "remove" || b.kind === "disconnect")) ||
+          (wire && b.kind === "remove" && incident(wire, b.id));
       if (sameProperty || sameAdd || staleTarget || (b.kind === "remove" && a.kind === "connect" && incident(a, b.id)))
         return [{ op: { kind: "skip", id: a.id } }, peer];
+      if (local.undo && (a.kind === "connect" || a.kind === "add")) return [{ ...local, op: restore(a, b) }, peer];
       if (a.id === b.id && a.kind === "move" && b.kind === "set" && (b.property === "x" || b.property === "y")) {
         const next = { ...a, dx: b.property === "x" ? 0 : a.dx, dy: b.property === "y" ? 0 : a.dy };
         return [next.dx || next.dy ? { ...local, op: next } : { op: { kind: "skip", id: a.id } }, peer];
