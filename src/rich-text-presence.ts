@@ -4,8 +4,18 @@ import { mapPresence, textPresence, type Pointer, type TextPresence } from "./pr
 import type { RichTextSession } from "./rich-text.js";
 import type { PresenceChannel } from "./websocket.js";
 
+export type TextPointer = {
+  id: string;
+  name: string;
+  color: string;
+  pos: number;
+  edge: { left: number; top: number; bottom: number };
+};
+
 export type RichTextPresenceOptions = {
   color: (index: number) => string;
+  /** Called after each overlay rebuild with viewport edges. An empty set clears all state, including on teardown. */
+  textPointers?: (layer: HTMLElement, content: HTMLElement) => (points: TextPointer[]) => void;
   /** Return the node view root for an embedded surface. Other targets use text edges. */
   pointTarget?: (target: Element) => Element | null;
 };
@@ -48,6 +58,7 @@ export function attachRichTextPresence(
   layer.className = "peer-layer";
   layer.setAttribute("aria-hidden", "true");
   view.dom.after(layer);
+  const render = options.textPointers?.(layer, view.dom);
   const peers = new Map<string, Peer>();
   let pointer: Pointer | null = null;
   let frame = 0,
@@ -92,7 +103,8 @@ export function attachRichTextPresence(
     frame = 0;
     layer.replaceChildren();
     const area = layer.getBoundingClientRect();
-    if (!area.width || !area.height) return;
+    const points: TextPointer[] = [];
+    if (!area.width || !area.height) return render?.([]);
     const sx = layer.offsetWidth / area.width,
       sy = layer.offsetHeight / area.height;
     function mark(peer: Peer, kind: string, x: number, y: number, width?: number, height?: number) {
@@ -106,7 +118,7 @@ export function attachRichTextPresence(
       if (kind === "pointer" || kind === "caret") el.dataset.name = peer.name;
       layer.append(el);
     }
-    for (const peer of peers.values()) {
+    for (const [id, peer] of peers) {
       const { selection, pointer } = peer.value;
       if (selection) {
         const { head, anchor } = selection;
@@ -151,16 +163,19 @@ export function attachRichTextPresence(
           }
         } else {
           const r = view.coordsAtPos(pos);
-          mark(peer, "pointer", r.left, (r.top + r.bottom) / 2);
+          if (render) points.push({ id, name: peer.name, color: options.color(peer.color), pos, edge: r });
+          else mark(peer, "pointer", r.left, (r.top + r.bottom) / 2);
         }
       }
     }
+    render?.(points);
   }
   function repaint() {
     if (!frame) frame = requestAnimationFrame(draw);
   }
   function reset() {
     sent = "";
+    render?.([]);
     peers.clear();
     layer.replaceChildren();
   }
@@ -248,6 +263,7 @@ export function attachRichTextPresence(
     clearInterval(sweep);
     clearTimeout(timer);
     cancelAnimationFrame(frame);
+    render?.([]);
     layer.remove();
   };
 }
