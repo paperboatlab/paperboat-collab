@@ -476,6 +476,9 @@ export abstract class Session<T> {
     if (!snapshot(b)) return this.refused(j);
     this.joined = this.here = true;
     const live = this.live;
+    // An in-flight batch can be acknowledged after this join was read.
+    // Only a new session or epoch can start again at a lower version.
+    if (!first && b.session === this.session && b.epoch === live.epoch && b.version < live.version) return;
     if (before === this.writeEvent) this.held = !b.saved && typeof b.why === "string" ? b.why : undefined;
     const previous = this.session,
       reopened = !first && b.session !== previous;
@@ -483,7 +486,7 @@ export abstract class Session<T> {
     this.writeSequence = b.sequence ?? 0;
     if (first || reopened) {
       this.snapshot(b, previous, b.receipt, reopened);
-    } else if (b.epoch !== live.epoch || b.version < live.version) {
+    } else if (b.epoch !== live.epoch) {
       if (!(await this.restart(b))) return;
     } else if (b.version > live.version) {
       // what was missed, if anything: asked for as steps, so that the history and the words typed here stay
@@ -572,7 +575,10 @@ export abstract class Session<T> {
   /** The server gives the document as it has it: its steps didn't fit, or it was read from the file again. */
   private async given(b: Theirs, receipt?: Receipt): Promise<boolean> {
     const live = this.live;
-    if (b.epoch !== live.epoch || b.version < live.version) return this.restart(b);
+    if (b.epoch !== live.epoch) return this.restart(b);
+    // Streamed edits already rebased the pending batch past this conflict.
+    // Retry on that base without changing the last confirmed write.
+    if (b.version < live.version) return true;
     this.snapshot(b, this.session, receipt);
     return true;
   }

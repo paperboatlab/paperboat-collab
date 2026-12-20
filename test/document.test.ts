@@ -22,6 +22,9 @@ const initial = JSON.stringify({ source: text, diagram: graph });
 const target = { workspace: "workspace", document: "design" };
 
 class ObservedSession extends DocumentSession<ReturnType<typeof adapter.read>, ReturnType<typeof adapter.decode>> {
+  get confirmedText() {
+    return adapter.write(this.live.base);
+  }
   get written() {
     return this.live.written;
   }
@@ -442,4 +445,63 @@ for (const same of [true, false])
       await host.drain();
       assert.equal(reopened.text, host.disk);
       assert.equal(reopened.status().head, "saved");
+    });
+
+for (const split of [false, true])
+  for (const timing of split ? ["before", "between", "after"] : ["before", "after"])
+    test(`opposite endpoint Undo ${timing} ${split ? "split batches" : "one peer batch"} restores the same wires`, async () => {
+      const host = new Host(),
+        a = host.client("a"),
+        b = host.client("b");
+      await host.drain();
+      const wires = [
+        { id: "e", from: "a", to: "b", properties: { gain: 7, label: "forward" } },
+        { id: "f", from: "b", to: "a", properties: { gain: 5, label: "return" } },
+        { id: "g", from: "b", to: "c", properties: { gain: 2, label: "other" } },
+      ];
+      b.edit({ part: "diagram", change: { op: { kind: "add", id: "c", x: 1, y: 1, name: "C" } } });
+      for (const wire of wires) b.edit({ part: "diagram", change: { op: { kind: "connect", ...wire } } });
+      await host.drain();
+      const expected = b.text;
+      const restore = (client: ObservedSession) => {
+        const change = undoCanvas(client.state.diagram);
+        assert.ok(change);
+        client.edit({ part: "diagram", change });
+      };
+      // Run only B's next send. A's deletion stays queued until B has restored its endpoint.
+      const sendB = async () => {
+        assert.equal(host.jobs.length, 2);
+        host.jobs.pop()?.();
+        await turn();
+        assert.equal(b.pending, false);
+        assert.equal(a.pending, true);
+      };
+      a.edit({ part: "diagram", change: { op: { kind: "remove", id: "a" } } });
+      if (timing === "before") restore(a);
+      b.edit({ part: "diagram", change: { op: { kind: "remove", id: "b" } } });
+      if (split) await sendB();
+      if (timing === "between") restore(a);
+      restore(b);
+      await sendB();
+      if (timing === "after") {
+        assert.deepEqual([...a.state.diagram.edges.keys()], ["g"]);
+        restore(a);
+      }
+      assert.equal(a.text, expected);
+      await host.drain();
+      assert.equal(host.order.version, 8);
+      assert.equal(adapter.write(host.state), expected);
+      assert.deepEqual(host.recovery, []);
+      assert.equal((await a.save()).saved, true);
+      assert.equal(host.disk, expected);
+      const reopened = host.client("fresh");
+      await host.drain();
+      for (const client of [a, b, reopened]) {
+        assert.equal(client.version, host.order.version);
+        assert.equal(client.confirmedText, expected);
+        assert.equal(client.text, expected);
+        assert.equal(client.status().head, "saved");
+        assert.equal(client.state.diagram.edges.size, wires.length);
+        for (const wire of wires) assert.deepEqual(client.state.diagram.edges.get(wire.id), wire);
+      }
     });

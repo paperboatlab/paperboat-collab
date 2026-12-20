@@ -16,8 +16,8 @@ export type CanvasEdit = {
   op: CanvasOp;
   undo?: true;
   rest?: readonly CanvasOp[];
-  /** Local rebase metadata for a peer connection hidden by a pending removal. */
-  detachedBy?: string;
+  /** Local only. Each hidden peer wire belongs to the first pending endpoint removal. */
+  detachedBy?: ReadonlyMap<string, string>;
 };
 export type Canvas = {
   nodes: ReadonlyMap<string, Vertex>;
@@ -192,9 +192,14 @@ function restoreWire(wire: Edge, peer: CanvasOp): Edge {
   return edge({ id: wire.id, from: wire.from, to: wire.to, ...(Object.keys(props).length && { properties: props }) });
 }
 
+function connections(op: CanvasOp): readonly Edge[] {
+  if (op.kind === "connect") return [op];
+  return op.kind === "add" ? (op.edges?.filter((wire) => incident(wire, op.id)) ?? []) : [];
+}
+
 // Peer edits still apply to a locally removed object. Update both the inverse
 // in history and a restoration already queued for submission.
-function restore(op: CanvasOp, peer: CanvasOp, detachedBy?: string): CanvasOp {
+function restore(op: CanvasOp, peer: CanvasOp, detachedBy?: CanvasEdit["detachedBy"]): CanvasOp {
   if (op.kind === "connect") return { kind: "connect", ...restoreWire(op, peer) };
   if (op.kind === "add") {
     const node = op.id === peer.id ? updateNode(op, peer) : op;
@@ -204,7 +209,11 @@ function restore(op: CanvasOp, peer: CanvasOp, detachedBy?: string): CanvasOp {
         return peer.kind !== "disconnect" || e.id !== peer.id;
       })
       .map((e) => restoreWire(e, peer));
-    if (peer.kind === "connect" && detachedBy === op.id) edges.push(edge(peer));
+    if (detachedBy) {
+      for (const wire of connections(peer)) {
+        if (detachedBy.get(wire.id) === op.id) edges.push(edge(wire));
+      }
+    }
     return { kind: "add", ...node, edges };
   }
   return op;
@@ -220,6 +229,8 @@ function applyOne(state: Canvas, edit: CanvasEdit, origin: "local" | "peer", inv
     wire = edges.get(key);
   let inverse: CanvasOp | undefined;
   function connect(e: Edge) {
+    const hidden = origin === "peer" && edit.detachedBy?.get(e.id);
+    if (hidden && !nodes.has(hidden)) return false;
     if (!nodes.has(e.from) || !nodes.has(e.to)) throw new RangeError("Missing connection endpoint");
     if (edges.has(e.id) || nodes.has(e.id)) throw new RangeError("Duplicate object ID");
     edges.set(e.id, edge(e));
@@ -229,11 +240,10 @@ function applyOne(state: Canvas, edit: CanvasEdit, origin: "local" | "peer", inv
     case "add":
       if (node || wire) throw new RangeError("Duplicate object ID");
       nodes.set(key, vertex(op));
-      for (const e of op.edges ?? []) if (incident(e, key)) connect(e);
+      for (const e of connections(op)) connect(e);
       inverse = { kind: "remove", id: key };
       break;
     case "connect":
-      if (origin === "peer" && edit.detachedBy && !nodes.has(edit.detachedBy)) break;
       if (connect(op)) inverse = { kind: "remove", id: key };
       break;
     case "disconnect":
@@ -397,8 +407,15 @@ export function createCanvasAdapter(validate?: CanvasValidator): Adapter<Canvas,
       }
       // The first removed endpoint owns the wire inverse. If both are
       // removed together, reverse-order Undo restores that endpoint last.
-      if (a.kind === "remove" && b.kind === "connect" && incident(b, a.id) && !peer.detachedBy)
-        return [local, { ...peer, detachedBy: a.id }];
+      if (a.kind === "remove") {
+        let detached: Map<string, string> | undefined;
+        for (const wire of connections(b)) {
+          if (!incident(wire, a.id) || peer.detachedBy?.has(wire.id)) continue;
+          detached ??= new Map(peer.detachedBy);
+          detached.set(wire.id, a.id);
+        }
+        if (detached) return [local, { ...peer, detachedBy: detached }];
+      }
       return [local, peer];
     },
   };

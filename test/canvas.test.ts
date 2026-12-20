@@ -401,3 +401,34 @@ test("restoring both endpoints of a gesture adds an accepted peer wire exactly o
   assert.deepEqual([...reopened.edges.keys()], ["back", "e0", "e1"]);
   assert.deepEqual(kept, []);
 });
+
+for (const queued of [true, false])
+  test(`a restored hub assigns each wire to its own ${queued ? "queued" : "historical"} endpoint inverse`, async () => {
+    const { client, deliver, persist, kept } = await wireFixture();
+    const expected = client.text;
+    client.editBatch([{ op: { kind: "remove", id: "n0" } }, { op: { kind: "remove", id: "n2" } }]);
+    const restore = () => {
+      const inverse = undo(client.state);
+      assert.ok(inverse);
+      client.edit(inverse);
+    };
+    if (queued) restore();
+    deliver({ op: { kind: "remove", id: "n1" } });
+    deliver({
+      op: {
+        kind: "add",
+        ...graph(3).nodes[1],
+        edges: [
+          { id: "e0", from: "n0", to: "n1", properties: { gain: 1 } },
+          { id: "e1", from: "n1", to: "n2" },
+        ],
+      },
+    });
+    if (!queued) restore();
+    assert.equal(client.text, expected);
+    deliver({ op: { kind: "set", id: "e0", property: "gain", value: 5 } });
+    deliver({ op: { kind: "disconnect", id: "e1" } });
+    const reopened = await persist();
+    assert.deepEqual([...reopened.edges.values()], [{ id: "e0", from: "n0", to: "n1", properties: { gain: 5 } }]);
+    assert.deepEqual(kept, []);
+  });
