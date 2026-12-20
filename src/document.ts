@@ -1,4 +1,12 @@
-import { Session, type LiveOptions, type Progress, type Theirs, type Update } from "./transport.js";
+import {
+  Session,
+  snapshotWritten,
+  STEPS,
+  type LiveOptions,
+  type Progress,
+  type Theirs,
+  type Update,
+} from "./transport.js";
 
 /** Pure operations on immutable editor states. Rebase returns [local over peer, peer over local].
  * Wire values carry document edits only. Selection and undo history stay with the window. */
@@ -8,8 +16,19 @@ export interface Adapter<S, O> {
   decode(json: unknown): O;
   encode(op: O): unknown;
   localOnly?(op: O): boolean;
+  /** A local command can enqueue several ordinary deltas in one request. */
+  expand?(op: O): readonly O[];
   apply(state: S, op: O, origin: "local" | "peer"): S;
-  rebase(local: O, peer: O): [O, O];
+  /** Apply one accepted batch atomically, running host validation once on its final candidate. */
+  applyBatch?(state: S, ops: readonly O[], origin: "local" | "peer"): S;
+  /** A superseded operation needs a recoverable draft before its replacement can be called saved. */
+  superseded?(local: O, mapped: O): boolean;
+  rebase(local: O, peer: O, previous?: S): [O, O];
+}
+
+function applyBatch<S, O>(adapter: Adapter<S, O>, state: S, ops: readonly O[], origin: "local" | "peer") {
+  if (adapter.applyBatch) return adapter.applyBatch(state, ops, origin);
+  return ops.reduce((next, op) => adapter.apply(next, op, origin), state);
 }
 
 type Parts = Record<string, Adapter<unknown, unknown>>;
@@ -43,15 +62,40 @@ export function compose<A extends Parts>(parts: A): Adapter<States<A>, Edit<A>> 
     localOnly({ part, change }) {
       return adapter(part).localOnly?.(change) ?? false;
     },
+    expand(edit) {
+      const { part, change } = edit;
+      return (
+        adapter(part)
+          .expand?.(change)
+          .map((change) => ({ part, change }) as Edit<A>) ?? [edit]
+      );
+    },
     encode({ part, change }) {
       return { part, change: adapter(part).encode(change) };
     },
     apply(state, { part, change }, origin) {
       return { ...state, [part]: adapter(part).apply(state[part], change, origin) };
     },
-    rebase(local, peer) {
+    applyBatch(state, changes, origin) {
+      const byPart = new Map<string, unknown[]>();
+      for (const { part, change } of changes as { part: string; change: unknown }[]) {
+        const group = byPart.get(part) ?? [];
+        group.push(change);
+        byPart.set(part, group);
+      }
+      const next: Record<string, unknown> = { ...state };
+      for (const [part, ops] of byPart) {
+        const a = adapter(part);
+        next[part] = applyBatch(a, next[part], ops, origin);
+      }
+      return next as States<A>;
+    },
+    superseded(local, mapped) {
+      return adapter(local.part).superseded?.(local.change, mapped.change) ?? false;
+    },
+    rebase(local, peer, previous) {
       if (local.part !== peer.part) return [local, peer];
-      const [a, b] = adapter(local.part).rebase(local.change, peer.change);
+      const [a, b] = adapter(local.part).rebase(local.change, peer.change, previous?.[local.part]);
       return [
         { ...local, change: a },
         { ...peer, change: b },
@@ -60,7 +104,7 @@ export function compose<A extends Parts>(parts: A): Adapter<States<A>, Edit<A>> 
   };
 }
 
-type Model<S, O> = Omit<Progress, "unconfirmed"> & { base: S; current: S; unconfirmed: { change: O }[] };
+type Model<S, O> = Omit<Progress, "unconfirmed"> & { base: S; current: S; unconfirmed: { change: O; end: boolean }[] };
 export class DocumentSession<S, O> extends Session<Model<S, O>> {
   private model: Model<S, O>;
   private readonly adapter: Adapter<S, O>;
@@ -84,11 +128,23 @@ export class DocumentSession<S, O> extends Session<Model<S, O>> {
   }
 
   edit(change: O) {
-    const current = this.adapter.apply(this.state, change, "local");
+    this.editBatch([change]);
+  }
+  /** A gesture and its dependent changes must fit one request, including after a reconnect. */
+  editBatch(changes: readonly O[]) {
+    if (!changes.length) return;
+    const pending = changes
+      .filter((change) => !this.adapter.localOnly?.(change))
+      .flatMap((change) => this.adapter.expand?.(change) ?? [change]);
+    if (pending.length > STEPS) throw new RangeError("Batch exceeds the step limit");
+    const current = applyBatch(this.adapter, this.state, changes, "local");
     this.model = {
       ...this.model,
       current,
-      unconfirmed: this.adapter.localOnly?.(change) ? this.model.unconfirmed : [...this.model.unconfirmed, { change }],
+      unconfirmed: [
+        ...this.model.unconfirmed,
+        ...pending.map((change, i) => ({ change, end: i === pending.length - 1 })),
+      ],
     };
     this.after();
   }
@@ -99,14 +155,18 @@ export class DocumentSession<S, O> extends Session<Model<S, O>> {
     this.after();
   }
   private confirmed(count: number) {
-    let state = this.model.base;
-    for (const { change } of this.model.unconfirmed.slice(0, count)) state = this.adapter.apply(state, change, "peer");
-    return state;
+    return applyBatch(
+      this.adapter,
+      this.model.base,
+      this.model.unconfirmed.slice(0, count).map((x) => x.change),
+      "peer",
+    );
   }
   protected prefix(count: number) {
     return this.adapter.write(this.confirmed(count));
   }
   protected encode(limit: number) {
+    while (limit < this.model.unconfirmed.length && limit > 0 && !this.model.unconfirmed[limit - 1].end) limit--;
     return this.model.unconfirmed.slice(0, limit).map(({ change }) => this.adapter.encode(change));
   }
   protected set(meta: Update) {
@@ -120,24 +180,40 @@ export class DocumentSession<S, O> extends Session<Model<S, O>> {
     } else this.put({ ...this.model, ...meta });
   }
   protected receive(steps: unknown[]) {
-    let { base, current, unconfirmed } = this.model;
+    let { unconfirmed } = this.model;
     try {
-      for (const json of steps) {
-        let peer = this.adapter.decode(json);
-        base = this.adapter.apply(base, peer, "peer");
-        unconfirmed = unconfirmed.map(({ change }) => {
-          const [next, mapped] = this.adapter.rebase(change, peer);
+      const decoded = steps.map((json) => this.adapter.decode(json));
+      const base = applyBatch(this.adapter, this.model.base, decoded, "peer");
+      const rebased: O[] = [];
+      let lost: string | null = null;
+      for (let peer of decoded) {
+        unconfirmed = unconfirmed.map(({ change, end }) => {
+          const [next, mapped] = this.adapter.rebase(change, peer, this.model.base);
+          if (this.adapter.superseded?.(change, next)) lost ??= this.text;
           peer = mapped;
-          return { change: next };
+          return { change: next, end };
         });
-        current = this.adapter.apply(current, peer, "peer");
+        rebased.push(peer);
       }
+      let current: S;
+      try {
+        current = applyBatch(this.adapter, this.model.current, rebased, "peer");
+      } catch {
+        // A valid accepted batch can invalidate a pending gesture (e.g. an occupied port).
+        if (!unconfirmed.length || !this.adapter.superseded) return null;
+        lost = this.text;
+        current = base;
+        unconfirmed = [];
+      }
+      return {
+        tr: { ...this.model, base, current, unconfirmed, version: this.version + steps.length },
+        lost,
+      };
     } catch {
       return null;
     }
-    return { tr: { ...this.model, base, current, unconfirmed, version: this.version + steps.length }, lost: null };
   }
-  protected whole(snapshot: Theirs) {
+  protected whole(snapshot: Theirs, written = snapshotWritten(this.model, snapshot)) {
     const base = this.adapter.read(snapshot.text);
     return {
       ...this.model,
@@ -146,14 +222,15 @@ export class DocumentSession<S, O> extends Session<Model<S, O>> {
       unconfirmed: [],
       epoch: snapshot.epoch,
       version: snapshot.version,
-      written: snapshot.version,
+      written,
     };
   }
-  protected resync(snapshot: Theirs, kept = 0) {
+  protected resync(snapshot: Theirs, kept = 0, reopened = false) {
+    const written = snapshotWritten(this.model, snapshot, reopened);
     // No operation history across an external replacement. Preserve an ambiguous
     // draft via the host recovery route instead of guessing at offsets in a new file.
     if (this.prefix(kept) !== snapshot.text) {
-      return { tr: this.whole(snapshot), lost: this.model.unconfirmed.length > kept ? this.text : null };
+      return { tr: this.whole(snapshot, written), lost: this.model.unconfirmed.length > kept ? this.text : null };
     }
     const tr = {
       ...this.model,
@@ -161,7 +238,7 @@ export class DocumentSession<S, O> extends Session<Model<S, O>> {
       unconfirmed: this.model.unconfirmed.slice(kept),
       epoch: snapshot.epoch,
       version: snapshot.version,
-      written: snapshot.version,
+      written,
     };
     return { tr, lost: null };
   }

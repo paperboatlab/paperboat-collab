@@ -2,6 +2,19 @@
 export type Destination = { workspace: string; document: string };
 export type Scope = Destination & { actor: string; window: string };
 export type Position = { session: string; epoch: number; version: number };
+/** A write confirms only the requested position in this session's file generation. */
+export function matchesPosition(
+  expected: { session?: string; epoch: number; version: number },
+  actual: { session?: unknown; epoch?: unknown; version?: unknown } | null,
+) {
+  return (
+    !!expected.session &&
+    actual?.session === expected.session &&
+    actual.epoch === expected.epoch &&
+    actual.version === expected.version
+  );
+}
+
 export type Receipt = Position & { batch?: string; count: number };
 export type Entry<T> = { version: number; step: T; by: string; batch?: string };
 export type Batch<T> = Position & { batch?: string; steps: readonly T[] };
@@ -71,6 +84,9 @@ export class OrderedSession<T> {
   }
   get version() {
     return this.cursor;
+  }
+  get position(): Position {
+    return { session: this.id, epoch: this.epoch, version: this.version };
   }
   reset() {
     this.generation++;

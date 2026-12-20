@@ -84,6 +84,19 @@ function fixture<E extends Editor>(editor: (options: LiveOptions) => E) {
         });
       if (route === "steps") {
         const count = (body.steps as unknown[]).length;
+        if (count === 0 && body.version !== host.version) {
+          return {
+            status: 409,
+            body: {
+              resync: true,
+              session: host.session,
+              epoch: 1,
+              version: host.version,
+              text: host.disk,
+              saved: true,
+            },
+          };
+        }
         host.version += count;
         if (host.loseAck) {
           host.loseAck = false;
@@ -100,9 +113,9 @@ function fixture<E extends Editor>(editor: (options: LiveOptions) => E) {
         return ok({ kept: true });
       }
       if (route === "leave" && host.loseLeave) throw new Error("offline");
-      if (host.fail) return ok({ saved: false, why: "full" });
+      if (host.fail) return ok({ session: host.session, epoch: 1, version: host.version, saved: false, why: "full" });
       host.disk = page.client.text;
-      return ok({ saved: true });
+      return ok({ session: host.session, epoch: 1, version: host.version, saved: true });
     },
   });
   host.disk = page.client.text;
@@ -256,4 +269,32 @@ test("a receipt from a previous session proves acceptance without proving a writ
   assert.deepEqual(versions, ["received red"]);
   assert.equal(client.text, "red");
   assert.equal(routes.filter((r) => r === "steps").length, 1);
+});
+
+test("head announcements detect missing saves and missed edits only in the current session", async () => {
+  const { client, host, type, tick, routes } = fixture(rich);
+  await tick();
+  const head = { type: "live-head", path: "note", session: "one", epoch: 1, saved: true, version: 1, sequence: 1 };
+  type("new ");
+  client.event(head);
+  assert.deepEqual(routes, ["join"]);
+  await tick();
+  assert.equal(client.presenceBase?.version, 1);
+  assert.equal(client.status().head, "saving");
+  host.disk = client.text;
+  client.event({ ...head, session: "stale" });
+  assert.equal(client.status().head, "saving");
+  client.event(head);
+  assert.equal(client.status().head, "saved");
+  host.disk = "changed";
+  host.version = 2;
+  client.event({ ...head, version: 2, session: "stale" });
+  await tick();
+  assert.deepEqual(routes, ["join", "steps"]);
+  client.event({ ...head, version: 2, sequence: 2 });
+  await tick();
+  assert.equal(client.text, host.disk);
+  assert.equal(client.presenceBase?.version, 2);
+  assert.equal(client.status().head, "saved");
+  assert.equal(routes.filter((r) => r === "join").length, 2);
 });
