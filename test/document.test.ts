@@ -505,3 +505,100 @@ for (const split of [false, true])
         for (const wire of wires) assert.deepEqual(client.state.diagram.edges.get(wire.id), wire);
       }
     });
+
+for (const deletes of ["overlapping", "sequential"] as const)
+  for (const restores of ["overlapping", "sequential"] as const)
+    for (const first of ["a", "b"] as const)
+      test(`${deletes} endpoint deletions then ${restores} Undo starting at ${first}`, async () => {
+        const host = new Host(),
+          a = host.client("a"),
+          b = host.client("b");
+        await host.drain();
+        const wire = { id: "e", from: "a", to: "b", properties: { label: "kept", gain: 3 } };
+        a.edit({ part: "diagram", change: { op: { kind: "connect", ...wire } } });
+        await host.drain();
+        const expected = a.text;
+        a.edit({ part: "diagram", change: { op: { kind: "remove", id: "a" } } });
+        if (deletes === "sequential") await host.drain();
+        b.edit({ part: "diagram", change: { op: { kind: "remove", id: "b" } } });
+        await host.drain();
+        assert.equal(host.order.version, 3);
+        assert.equal(host.state.diagram.nodes.size, 0);
+        const restore = (client: ObservedSession) => {
+          const change = undoCanvas(client.state.diagram);
+          assert.ok(change);
+          client.edit({ part: "diagram", change });
+        };
+        restore(first === "a" ? a : b);
+        if (restores === "sequential") {
+          await host.drain();
+          assert.equal(host.state.diagram.edges.size, 0);
+          assert.equal(host.state.diagram.nodes.size, 1);
+          assert.equal((await a.save()).saved, true);
+          assert.equal(adapter.read(host.disk).diagram.edges.size, 0);
+        }
+        restore(first === "a" ? b : a);
+        await host.drain();
+        assert.equal(host.order.version, 5);
+        assert.equal(adapter.write(host.state), expected);
+        assert.equal((await b.save()).saved, true);
+        assert.equal(host.disk, expected);
+        const fresh = host.client("new");
+        await host.drain();
+        for (const client of [a, b, fresh]) {
+          assert.equal(client.version, 5);
+          assert.equal(client.confirmedText, expected);
+          assert.equal(client.text, expected);
+          assert.deepEqual([...client.state.diagram.edges.values()], [wire]);
+          assert.equal(client.status().head, "saved");
+        }
+        assert.deepEqual(host.recovery, []);
+      });
+
+for (const remove of ["disconnect", "remove"] as const)
+  test(`explicit ${remove} while both endpoints are absent cancels wire restoration`, async () => {
+    const host = new Host(),
+      a = host.client("a"),
+      b = host.client("b"),
+      c = host.client("c");
+    await host.drain();
+    a.edit({ part: "diagram", change: { op: { kind: "connect", id: "e", from: "a", to: "b" } } });
+    await host.drain();
+    a.edit({ part: "diagram", change: { op: { kind: "remove", id: "a" } } });
+    b.edit({ part: "diagram", change: { op: { kind: "remove", id: "b" } } });
+    await host.drain();
+    c.edit({ part: "diagram", change: { op: { kind: remove, id: "e" } } });
+    await host.drain();
+    for (const client of [a, b]) {
+      const change = undoCanvas(client.state.diagram);
+      assert.ok(change);
+      client.edit({ part: "diagram", change });
+      await host.drain();
+    }
+    assert.equal((await a.save()).saved, true);
+    assert.equal(host.disk, initial);
+    for (const client of [a, b, c]) assert.equal(client.text, initial);
+  });
+
+for (const kind of ["disconnect", "remove"] as const)
+  for (const immediate of [false, true])
+    test(`a queued ${kind} survives endpoint deletion with ${immediate ? "immediate" : "later"} Undo`, async () => {
+      const host = new Host(),
+        a = host.client("a"),
+        b = host.client("b");
+      await host.drain();
+      a.edit({ part: "diagram", change: { op: { kind: "connect", id: "e", from: "a", to: "b" } } });
+      await host.drain();
+      a.edit({ part: "diagram", change: { op: { kind: "remove", id: "a" } } });
+      b.edit({ part: "diagram", change: { op: { kind, id: "e" } } });
+      if (!immediate) await host.drain();
+      const change = undoCanvas(a.state.diagram);
+      assert.ok(change);
+      a.edit({ part: "diagram", change });
+      await host.drain();
+      assert.equal((await a.save()).saved, true);
+      assert.equal(host.disk, initial);
+      assert.equal(a.text, initial);
+      assert.equal(b.text, initial);
+      assert.deepEqual(host.recovery, []);
+    });

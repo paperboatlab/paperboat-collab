@@ -1,4 +1,12 @@
-import { Session, STEPS, type LiveOptions, type Progress, type Theirs, type Update } from "./transport.js";
+import {
+  Session,
+  snapshotWritten,
+  STEPS,
+  type LiveOptions,
+  type Progress,
+  type Theirs,
+  type Update,
+} from "./transport.js";
 
 /** Pure operations on immutable editor states. Rebase returns [local over peer, peer over local].
  * Wire values carry document edits only. Selection and undo history stay with the window. */
@@ -205,7 +213,7 @@ export class DocumentSession<S, O> extends Session<Model<S, O>> {
       return null;
     }
   }
-  protected whole(snapshot: Theirs, written = snapshot.version) {
+  protected whole(snapshot: Theirs, written = snapshotWritten(this.model, snapshot)) {
     const base = this.adapter.read(snapshot.text);
     return {
       ...this.model,
@@ -218,12 +226,7 @@ export class DocumentSession<S, O> extends Session<Model<S, O>> {
     };
   }
   protected resync(snapshot: Theirs, kept = 0, reopened = false) {
-    // A catch-up snapshot can be newer than the join that started it. Its
-    // version describes the accepted graph, even if the writer is still busy.
-    const written =
-      !reopened && snapshot.epoch === this.model.epoch && snapshot.version >= this.version
-        ? this.model.written
-        : snapshot.version;
+    const written = snapshotWritten(this.model, snapshot, reopened);
     // No operation history across an external replacement. Preserve an ambiguous
     // draft via the host recovery route instead of guessing at offsets in a new file.
     if (this.prefix(kept) !== snapshot.text) {

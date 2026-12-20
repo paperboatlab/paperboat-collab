@@ -7,7 +7,7 @@ import type { EditorProps, EditorView } from "prosemirror-view";
 import { type Branch, type Item, historyOf, over, undoRanges, ownHistory } from "./history.js";
 import { towards } from "./towards.js";
 import { mapRange, type Range } from "./presence.js";
-import { Session, type LiveOptions, type Theirs } from "./transport.js";
+import { Session, snapshotWritten, type LiveOptions, type Theirs } from "./transport.js";
 export type { Theirs } from "./transport.js";
 export { towards } from "./towards.js";
 export * from "./history.js";
@@ -274,8 +274,7 @@ export function resync(
         epoch: theirs.epoch,
         version: theirs.version,
         unconfirmed,
-        // the note was read from the file again: what the server has is what the file has
-        written: theirs.epoch === live.epoch ? live.written : theirs.version,
+        written: snapshotWritten(live, theirs, reopened),
       },
     });
   if (!mine.length) {
@@ -283,7 +282,7 @@ export function resync(
     return { tr: tr.setMeta("addToHistory", false).setMeta(liveKey, joined([])), lost: null };
   }
   const out = state.tr;
-  if (!back(out, mine)) return { tr: whole(state, theirs), lost: options(state).serialize(state.doc) };
+  if (!back(out, mine)) return { tr: whole(state, theirs, reopened), lost: options(state).serialize(state.doc) };
   // what the server has that this window's base hasn't: its changes, as steps on the note without what was typed here
   let came = snapshotChange(EditorState.create({ doc: out.doc }), theirs, options(state));
   // Enter can be saved in the live tree but have no Markdown on disk. If a new session
@@ -324,11 +323,16 @@ export function resync(
  * server read the note from the file again, and the session has kept what was typed here as a version of its own
  * first.
  */
-export function whole(state: EditorState, theirs: Theirs): Transaction {
+export function whole(state: EditorState, theirs: Theirs, reopened = false): Transaction {
   const live = liveKey.getState(state);
   if (!live) throw new Error("live editing: the note has no live state");
   return become(state, options(state).snapshot(theirs), {
-    joined: { epoch: theirs.epoch, version: theirs.version, unconfirmed: [], written: theirs.version },
+    joined: {
+      epoch: theirs.epoch,
+      version: theirs.version,
+      unconfirmed: [],
+      written: snapshotWritten(live, theirs, reopened),
+    },
   });
 }
 

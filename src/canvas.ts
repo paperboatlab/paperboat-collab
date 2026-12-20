@@ -3,7 +3,9 @@ import type { Adapter } from "./document.js";
 export type Vertex = { id: string; x: number; y: number; name: string; properties?: Readonly<Record<string, unknown>> };
 export type Edge = { id: string; from: string; to: string; properties?: Readonly<Record<string, unknown>> };
 export type CanvasOp =
-  | ({ kind: "add"; edges?: Edge[] } & Vertex)
+  // Deferred wires accompany a restoration while their other endpoint is
+  // absent. Only a later, validated add can put them back into the graph.
+  | ({ kind: "add"; edges?: Edge[]; deferred?: Edge[] } & Vertex)
   | ({ kind: "connect" } & Edge)
   | { kind: "disconnect"; id: string }
   | { kind: "move"; id: string; dx: number; dy: number }
@@ -81,7 +83,14 @@ function decode(value: unknown): CanvasEdit {
   const key = id(op.id);
   switch (op.kind) {
     case "add":
-      return { op: { kind: "add", ...vertex(op), edges: op.edges?.map(edge) } };
+      return {
+        op: {
+          kind: "add",
+          ...vertex(op),
+          edges: op.edges?.map(edge),
+          ...(op.deferred !== undefined && { deferred: op.deferred.map(edge) }),
+        },
+      };
     case "connect":
       return { op: { kind: "connect", ...edge(op) } };
     case "disconnect":
@@ -203,18 +212,32 @@ function restore(op: CanvasOp, peer: CanvasOp, detachedBy?: CanvasEdit["detached
   if (op.kind === "connect") return { kind: "connect", ...restoreWire(op, peer) };
   if (op.kind === "add") {
     const node = op.id === peer.id ? updateNode(op, peer) : op;
-    const edges = (op.edges ?? [])
-      .filter((e) => {
-        if (peer.kind === "remove") return e.id !== peer.id && !incident(e, peer.id);
-        return peer.kind !== "disconnect" || e.id !== peer.id;
-      })
-      .map((e) => restoreWire(e, peer));
-    if (detachedBy) {
-      for (const wire of connections(peer)) {
-        if (detachedBy.get(wire.id) === op.id) edges.push(edge(wire));
+    const active = new Map<string, Edge>(),
+      waiting = new Map<string, Edge>();
+    function retain(wire: Edge, hidden: boolean) {
+      if ((peer.kind === "disconnect" || peer.kind === "remove") && peer.id === wire.id) return;
+      (hidden ? waiting : active).set(wire.id, restoreWire(wire, peer));
+    }
+    for (const wire of op.edges ?? []) retain(wire, peer.kind === "remove" && incident(wire, peer.id));
+    for (const wire of op.deferred ?? []) retain(wire, peer.kind !== "add" || !incident(wire, peer.id));
+    // Either window may have observed the first removal before making
+    // its own. Transfer the common wires to whichever inverse runs last.
+    if (peer.kind === "add") {
+      for (const wire of peer.deferred ?? []) {
+        if (incident(wire, peer.id) && incident(wire, op.id) && !active.has(wire.id)) active.set(wire.id, wire);
       }
     }
-    return { kind: "add", ...node, edges };
+    if (detachedBy) {
+      for (const wire of connections(peer)) {
+        if (detachedBy.get(wire.id) === op.id) active.set(wire.id, edge(wire));
+      }
+    }
+    return {
+      kind: "add",
+      ...vertex(node),
+      edges: [...active.values()],
+      ...(waiting.size && { deferred: [...waiting.values()] }),
+    };
   }
   return op;
 }
@@ -241,6 +264,20 @@ function applyOne(state: Canvas, edit: CanvasEdit, origin: "local" | "peer", inv
       if (node || wire) throw new RangeError("Duplicate object ID");
       nodes.set(key, vertex(op));
       for (const e of connections(op)) connect(e);
+      if (op.deferred?.length) {
+        const seen = new Set<string>();
+        for (const e of op.deferred) {
+          if (
+            !incident(e, key) ||
+            (nodes.has(e.from) && nodes.has(e.to)) ||
+            seen.has(e.id) ||
+            edges.has(e.id) ||
+            nodes.has(e.id)
+          )
+            throw new RangeError("Invalid deferred connection");
+          seen.add(e.id);
+        }
+      }
       inverse = { kind: "remove", id: key };
       break;
     case "connect":
@@ -392,11 +429,29 @@ export function createCanvasAdapter(validate?: CanvasValidator): Adapter<Canvas,
         wire = previous?.edges.get(a.id),
         staleTarget =
           (a.id === b.id && (b.kind === "remove" || b.kind === "disconnect")) ||
-          (wire && b.kind === "remove" && incident(wire, b.id));
+          (wire && b.kind === "remove" && incident(wire, b.id) && a.kind !== "remove" && a.kind !== "disconnect");
       if (sameProperty || sameAdd || staleTarget || (b.kind === "remove" && a.kind === "connect" && incident(a, b.id)))
         return [{ op: { kind: "skip", id: a.id } }, peer];
-      if (local.undo && (a.kind === "connect" || a.kind === "add"))
-        return [{ ...local, op: restore(a, b, peer.detachedBy) }, peer];
+      // An explicit wire removal still matters when a concurrent endpoint
+      // removal hid the wire. Keep it over a later peer restoration too.
+      if (
+        (a.kind === "disconnect" || a.kind === "remove") &&
+        b.kind === "add" &&
+        (b.edges?.some((e) => e.id === a.id) || b.deferred?.some((e) => e.id === a.id))
+      )
+        return [local, { ...peer, op: restore(b, a) }];
+      if (local.undo && (a.kind === "connect" || a.kind === "add")) {
+        const restored = restore(a, b, peer.detachedBy);
+        // Both endpoints can already be back optimistically. Project the
+        // same reconnection into the peer step applied to that local view.
+        if (a.kind === "add" && b.kind === "add" && (a.deferred || b.deferred)) {
+          return [
+            { ...local, op: restored },
+            { ...peer, op: restore(b, a) },
+          ];
+        }
+        return [{ ...local, op: restored }, peer];
+      }
       if (a.id === b.id && a.kind === "move" && b.kind === "set" && (b.property === "x" || b.property === "y")) {
         const next = { ...a, dx: b.property === "x" ? 0 : a.dx, dy: b.property === "y" ? 0 : a.dy };
         return [next.dx || next.dy ? { ...local, op: next } : { op: { kind: "skip", id: a.id } }, peer];

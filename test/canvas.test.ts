@@ -432,3 +432,62 @@ for (const queued of [true, false])
     assert.deepEqual([...reopened.edges.values()], [{ id: "e0", from: "n0", to: "n1", properties: { gain: 5 } }]);
     assert.deepEqual(kept, []);
   });
+
+for (const queued of [true, false])
+  test(`restoring both endpoints validates the occupied port with ${queued ? "queued" : "stored"} Undo`, async () => {
+    const checked = createCanvasAdapter(
+      ({ edges }) => new Set(Array.from(edges.values(), (e) => e.to)).size === edges.size,
+    );
+    const { client, deliver, persist, kept } = await wireFixture(checked);
+    client.edit({ op: { kind: "remove", id: "n0" } });
+    await persist();
+    deliver({ op: { kind: "remove", id: "n1" } });
+    const restore = () => {
+      const change = undo(client.state);
+      assert.ok(change);
+      client.edit(change);
+    };
+    if (queued) restore();
+    deliver({ op: { kind: "add", ...graph(3).nodes[1], edges: [graph(3).edges[1]] } });
+    const draft = client.text;
+    deliver({ op: { kind: "connect", id: "peer", from: "n2", to: "n1" } });
+    if (queued) {
+      await tick();
+      assert.deepEqual(kept, [draft]);
+    } else {
+      const before = client.text;
+      assert.throws(restore, CanvasValidationError);
+      assert.equal(client.text, before);
+      assert.deepEqual(kept, []);
+    }
+    const reopened = await persist();
+    assert.equal(reopened.nodes.has("n0"), false);
+    assert.equal(reopened.edges.has("e0"), false);
+    assert.equal(reopened.edges.has("peer"), true);
+    if (!queued) {
+      deliver({ op: { kind: "disconnect", id: "peer" } });
+      restore();
+      const retry = await persist();
+      assert.deepEqual(retry.edges.get("e0"), { id: "e0", from: "n0", to: "n1", properties: { gain: 1 } });
+    }
+  });
+
+test("a deferred connection must be unique and point to a missing opposite endpoint", () => {
+  const state = canvas.apply(read(), { op: { kind: "remove", id: "n0" } }, "peer");
+  const add = { kind: "add", ...graph(3).nodes[0] };
+  const wire = { id: "lost", from: "n0", to: "missing" };
+  for (const deferred of [
+    [wire, wire],
+    [{ ...wire, id: "e1" }],
+    [{ ...wire, from: "other" }],
+    [{ ...wire, to: "n1" }],
+  ]) {
+    assert.throws(
+      () => canvas.apply(state, canvas.decode({ ...add, deferred }), "peer"),
+      /Invalid deferred connection/,
+    );
+  }
+  const accepted = canvas.apply(state, canvas.decode({ ...add, deferred: [wire] }), "peer");
+  assert.equal(accepted.edges.has("lost"), false);
+  assert.ok(!canvas.write(accepted).includes("lost"));
+});

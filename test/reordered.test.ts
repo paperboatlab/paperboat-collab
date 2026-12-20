@@ -232,3 +232,118 @@ for (const Editor of [Rich, CodeEditor])
     assert.equal(a.text, "one red");
     assert.equal(a.status().head, "saving");
   });
+
+for (const Editor of [Rich, CodeEditor])
+  for (const timing of ["leave", "failed leave", "restart", "saved notice", "newer reset", "stream", "join"] as const)
+    test(`${Editor.name} requires write evidence after a missed reset: ${timing}`, async () => {
+      const jobs: (() => void)[] = [],
+        drafts: string[] = [],
+        heads: string[] = [],
+        flushes: unknown[] = [];
+      let session = "one",
+        epoch = 1,
+        version = 0,
+        text = "old",
+        disk = text,
+        blocked = timing === "failed leave";
+      let release!: () => void;
+      const delay = new Promise<void>((done) => {
+        release = done;
+      });
+      const snapshot = () => ({ session, epoch, version, text });
+      const options: LiveOptions = {
+        window: "a",
+        path: target.document,
+        text,
+        connected: () => true,
+        later: (job) => jobs.push(job),
+        async ask(route, body) {
+          const ok = (body: Record<string, unknown>) => ({ status: 200, body });
+          if (route === "join") return ok({ ...snapshot(), saved: disk === text });
+          if (route === "steps") {
+            assert.deepEqual([body.epoch, body.version], [1, 0]);
+            const reply = { ...snapshot(), resync: true };
+            await delay;
+            return { status: 409, body: reply };
+          }
+          if (route === "keep") {
+            drafts.push(String(body.text));
+            return ok({ kept: true });
+          }
+          if (route === "leave") {
+            flushes.push(body.flush);
+            if (!body.flush) return ok({});
+          } else assert.equal(route, "save");
+          if (blocked) return ok({ saved: false, why: "full" });
+          disk = text;
+          return ok({ saved: true });
+        },
+      };
+      const a = new Editor(options);
+      a.start();
+      await turn();
+      const old = snapshot();
+      epoch = 2;
+      version = 1;
+      disk = "replacement";
+      text = "replacement peer";
+      const stream = (type: string) => a.event({ ...snapshot(), type, path: target.document });
+      const editing = timing !== "stream" && timing !== "join";
+      if (editing) a.type("local ");
+      a.subscribe((s) => heads.push(s.head));
+      if (timing === "stream") stream("live-resync");
+      else if (timing === "join") a.again();
+      else {
+        for (const job of jobs.splice(0)) job();
+        await turn();
+        if (timing === "newer reset") {
+          epoch = 3;
+          text = "newer peer";
+          disk = "newer";
+          stream("live-resync");
+          await turn();
+        }
+        release();
+      }
+      await turn();
+      assert.deepEqual(drafts, editing ? ["local old"] : []);
+      assert.equal(a.text, text);
+      assert.equal(a.progress.epoch, epoch);
+      assert.equal(a.progress.version, 1);
+      a.event({ ...old, type: "live-saved", path: target.document, version: 1 });
+      assert.equal(a.progress.written, 0);
+      assert.equal(a.status().head, "saving");
+      assert.ok(!heads.includes("saved"));
+      if (timing === "restart") {
+        a.away();
+        session = "two";
+        epoch = 1;
+        version = 0;
+        text = disk;
+        a.again();
+        await turn();
+        assert.deepEqual(drafts, ["local old", "replacement peer"]);
+        assert.equal(a.text, disk);
+      } else {
+        if (timing === "saved notice") {
+          disk = text;
+          stream("live-saved");
+        }
+        await a.part();
+        assert.deepEqual(flushes, [timing !== "saved notice"]);
+        if (blocked) {
+          assert.equal(disk, "replacement");
+          assert.equal(a.status().head, "not saved");
+          assert.equal(a.progress.written, 0);
+          blocked = false;
+          assert.equal((await a.save()).saved, true);
+        }
+        assert.equal(a.progress.written, 1);
+      }
+      assert.equal(disk, text);
+      const fresh = new Editor({ ...options, window: "new", text: disk });
+      fresh.start();
+      await turn();
+      assert.equal(fresh.text, disk);
+      assert.equal(fresh.status().head, "saved");
+    });

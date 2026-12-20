@@ -10,6 +10,12 @@ export type Progress = {
   closed: boolean;
   unconfirmed: readonly object[];
 };
+// Each epoch opens from disk at version zero. A replacement snapshot can
+// already contain later, unwritten edits. Only the writer can confirm those.
+export function snapshotWritten(live: Progress, theirs: Theirs, reopened = false) {
+  return reopened || live.epoch !== theirs.epoch ? 0 : live.written;
+}
+
 export type Update = { ack: number; version: number } | { written: number } | { closed: boolean };
 export type Rebased<T> = { tr: T; lost: string | null };
 
@@ -478,7 +484,12 @@ export abstract class Session<T> {
     const live = this.live;
     // An in-flight batch can be acknowledged after this join was read.
     // Only a new session or epoch can start again at a lower version.
-    if (!first && b.session === this.session && b.epoch === live.epoch && b.version < live.version) return;
+    if (
+      !first &&
+      b.session === this.session &&
+      (b.epoch < live.epoch || (b.epoch === live.epoch && b.version < live.version))
+    )
+      return;
     if (before === this.writeEvent) this.held = !b.saved && typeof b.why === "string" ? b.why : undefined;
     const previous = this.session,
       reopened = !first && b.session !== previous;
@@ -575,6 +586,7 @@ export abstract class Session<T> {
   /** The server gives the document as it has it: its steps didn't fit, or it was read from the file again. */
   private async given(b: Theirs, receipt?: Receipt): Promise<boolean> {
     const live = this.live;
+    if (b.epoch < live.epoch) return true;
     if (b.epoch !== live.epoch) return this.restart(b);
     // Streamed edits already rebased the pending batch past this conflict.
     // Retry on that base without changing the last confirmed write.
@@ -613,7 +625,7 @@ export abstract class Session<T> {
       const prefix = this.prefix(sent.count);
       if (prefix !== theirs.text) {
         if (this.prefix(0) === theirs.text) return replay();
-        const got = this.resync(theirs, sent.count);
+        const got = this.resync(theirs, sent.count, reopened);
         const draft = reopened && live.version > live.written ? this.text : prefix;
         return this.rebased(undefined, { tr: got.tr, lost: got.lost ?? draft });
       }
