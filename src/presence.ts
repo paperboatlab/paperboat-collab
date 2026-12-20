@@ -110,10 +110,33 @@ export class TextPresenceRelay {
       body.path !== scope.document ||
       body.session !== order.id ||
       body.epoch !== order.epoch ||
-      body.version !== order.version
+      typeof body.version !== "number" ||
+      !Number.isSafeInteger(body.version) ||
+      body.version < 0 ||
+      body.version > order.version
     )
       return;
-    const value = textPresence(body, size);
+    let positions: unknown = body;
+    if (body.version !== order.version) {
+      // A departure has no coordinates and stays valid across edits in this epoch.
+      if (body.pointer === null && body.selection === null && !body.submitted)
+        return this.clear(scope.window, scope.document);
+      const submitted = body.submitted as Record<string, unknown> | undefined;
+      const receipt = order.receipt(scope);
+      if (
+        !submitted ||
+        !receipt?.batch ||
+        receipt.session !== order.id ||
+        receipt.epoch !== order.epoch ||
+        receipt.batch !== submitted.batch ||
+        receipt.count !== submitted.count ||
+        receipt.version !== body.version ||
+        receipt.version + receipt.count !== order.version
+      )
+        return;
+      positions = submitted.value;
+    }
+    const value = textPresence(positions, size);
     if (!value) return;
     if (!value.pointer && !value.selection) return this.clear(scope.window, scope.document);
     const previous = this.active.get(scope.window)?.source;

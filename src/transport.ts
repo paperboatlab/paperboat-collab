@@ -228,6 +228,15 @@ export abstract class Session<T> {
     return { path: this.path, session: this.session, epoch, version };
   }
 
+  /** The exact optimistic prefix whose reply may still be in transit. */
+  get presenceSubmission() {
+    const sent = this.sending,
+      live = this.live;
+    if (sent && sent.version === live.version && sent.epoch === live.epoch && sent.first === live.unconfirmed[0])
+      return { batch: sent.batch, count: sent.count };
+    return undefined;
+  }
+
   subscribe(f: (status: LiveStatus) => void) {
     this.heard.add(f);
     return () => void this.heard.delete(f);

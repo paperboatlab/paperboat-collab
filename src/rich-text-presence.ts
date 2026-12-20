@@ -57,14 +57,23 @@ export function attachRichTextPresence(
   let base = session.presenceBase;
   function publish(force = false) {
     const current = session.presenceBase;
-    if (!current || session.pending) return;
+    if (!current) return;
     const { anchor, head } = view.state.selection;
-    const data = { ...current, selection: document.activeElement === view.dom ? { anchor, head } : null, pointer };
+    const local = { selection: document.activeElement === view.dom ? { anchor, head } : null, pointer };
+    // A reply may be delayed after the writer accepted a prefix. Send the
+    // positions on both possible bases, never the unsubmitted content.
+    const mapping = session.pendingMapping;
+    const prefix = session.presenceSubmission;
+    const submitted =
+      prefix && (local.selection || local.pointer)
+        ? { ...prefix, value: remap(local, mapping.slice(prefix.count).invert()) }
+        : undefined;
+    const data = { ...current, ...remap(local, mapping.invert()), ...(submitted && { submitted }) };
     const key = JSON.stringify(data);
     if (!force && sent === key) return;
-    if (!sent && !data.selection && !data.pointer) return;
+    if (!sent && !local.selection && !local.pointer) return;
     if (socket.publish(data)) {
-      sent = data.selection || data.pointer ? key : "";
+      sent = local.selection || local.pointer ? key : "";
       lastSent = performance.now();
     }
   }

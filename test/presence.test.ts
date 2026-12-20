@@ -58,3 +58,34 @@ test("the relay binds positions to the authorized author, document and current o
   relay.clear("a");
   assert.deepEqual(events, [event, { ...event, value: null }, next, { ...next, value: null }]);
 });
+
+test("pending positions follow only the sender's exact accepted prefix and a clear needs no position", () => {
+  const scope = { workspace: "w", document: "d", window: "a", actor: "1" };
+  const order = new OrderedSession({ ...scope, session: "s", allowed: () => true });
+  const events: TextPresenceEvent[] = [];
+  const relay = new TextPresenceRelay((_, e) => events.push(e));
+  const identity = { name: "A", color: 1 };
+  const value = { selection: { anchor: 3, head: 3 }, pointer: null };
+  const base = { path: "d", session: "s", epoch: 1, version: 0 };
+  const submitted = { batch: "b", count: 1, value: { selection: { anchor: 5, head: 5 }, pointer: null } };
+  const send = (change: Record<string, unknown>) =>
+    relay.receive(order, scope, identity, 6, { ...base, ...value, submitted, ...change });
+  send({});
+  assert.deepEqual(events[0].value, value);
+  order.submit(scope, { ...base, batch: "b", steps: ["hi"] }, () => true);
+  for (const wrong of [{ batch: "other" }, { count: 2 }, { value: { ...value, pointer: { pos: 99 } } }])
+    send({ submitted: { ...submitted, ...wrong } });
+  relay.receive(order, { ...scope, window: "other" }, identity, 6, { ...base, ...value, submitted });
+  assert.equal(events.length, 1);
+  send({});
+  assert.equal(events[1].version, 1);
+  assert.deepEqual(events[1].value, submitted.value);
+  order.submit({ ...scope, window: "b" }, { ...base, version: 1, batch: "peer", steps: ["x"] }, () => true);
+  send({});
+  const clear = { pointer: null, selection: null, submitted: undefined };
+  send({ ...clear, epoch: 0 });
+  send({ ...clear, version: 3 });
+  assert.equal(events.length, 2);
+  send(clear);
+  assert.equal(events.at(-1)?.value, null);
+});
