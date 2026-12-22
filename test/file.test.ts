@@ -212,8 +212,7 @@ test("a change made outside joins the live text as a step: what is being typed s
   const typed = ChangeSet.of({ from: 5, insert: "0" }, fileText.read(start).editor.doc.length);
   assert.equal(doc.handle(scope, "steps", { ...base, steps: [typed.toJSON()] }).status, 200);
   // another app saves the file it had read, its own line changed
-  const before = disk.read(),
-    theirs = before.replace("gain = 2", "gain = 2.5  # tuned\r\nk2 = 7");
+  const theirs = disk.read().replace("gain = 2", "gain = 2.5  # tuned\r\nk2 = 7");
   events.length = 0;
   fs.writeFileSync(disk.at, theirs);
   doc.refresh();
@@ -221,14 +220,14 @@ test("a change made outside joins the live text as a step: what is being typed s
   assert.equal(doc.content(), theirs);
   assert.equal(doc.head().epoch, base.epoch);
   assert.equal(doc.head().saved, true);
-  assert.deepEqual(disk.kept, [before], "the line it changed is in a copy");
+  assert.deepEqual(disk.kept, [], "nothing was displaced");
   // a step made before that save is told what it missed, and isn't lost
   const late = doc.handle(scope, "steps", { ...base, version: 1, steps: [typed.toJSON()] });
   assert.equal(late.status, 409);
   assert.equal(((late.body?.steps ?? []) as unknown[]).length, 1);
 });
 
-test("a change from outside takes nothing people typed without a copy of the text as it was", (t) => {
+test("a line typed here never leaves without a copy of the text as it was", (t) => {
   const start = "k = 1\ngain = 2\n";
   const disk = onDisk(t, start),
     doc = disk.open();
@@ -239,16 +238,14 @@ test("a change from outside takes nothing people typed without a copy of the tex
   };
   // nobody has typed yet: the file is its writer's own
   save("k = 1\ngain = 3\n");
-  assert.deepEqual(disk.kept, []);
   const typed = ChangeSet.of({ from: doc.size(), insert: "mine = 4\n" }, doc.size());
   assert.equal(doc.handle(disk.scope, "steps", { ...doc.head(), steps: [typed.toJSON()] }).status, 200);
-  const both = disk.read();
-  // adding takes nothing out
-  save(`${both}theirs = 5\n`);
+  // a program that read the file since changes it and leaves that line
+  save("k = 1\ngain = 5\nmine = 4\n");
   assert.deepEqual(disk.kept, []);
-  // a program saves the copy it had read before the line was typed
+  // another saves the copy it had read before the line was typed
   save("k = 1\ngain = 6\n");
-  assert.deepEqual(disk.kept, [`${both}theirs = 5\n`]);
+  assert.deepEqual(disk.kept, ["k = 1\ngain = 5\nmine = 4\n"]);
 });
 
 test("endings and a last line that change outside still arrive whole", (t) => {
