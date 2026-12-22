@@ -20,6 +20,7 @@
     "./code": "./dist/code.js",
     "./text": "./dist/text.js",
     "./file": "./dist/file.js",
+    "./client": "./dist/client.js",
     "./canvas": "./dist/canvas.js",
     "./rich-text/server": "./dist/steps.js"
   },
@@ -34,6 +35,7 @@
     "@types/node": "^22.19.0",
     "@codemirror/commands": "^6.11.2",
     "@codemirror/state": "^6.5.0",
+    "@codemirror/view": "^6.43.15",
     "prosemirror-history": "^1.5.2",
     "prosemirror-model": "^1.25.13",
     "prosemirror-state": "^1.4.4",
@@ -42,7 +44,9 @@
     "prosemirror-view": "^1.44.0"
   },
   "peerDependencies": {
+    "@codemirror/commands": "^6.11.0",
     "@codemirror/state": "^6.5.0",
+    "@codemirror/view": "^6.43.0",
     "prosemirror-history": "^1.5.2",
     "prosemirror-model": "^1.25.13",
     "prosemirror-state": "^1.4.4",
@@ -50,6 +54,12 @@
     "prosemirror-view": "^1.44.0"
   },
   "peerDependenciesMeta": {
+    "@codemirror/commands": {
+      "optional": true
+    },
+    "@codemirror/view": {
+      "optional": true
+    },
     "@codemirror/state": {
       "optional": true
     },
