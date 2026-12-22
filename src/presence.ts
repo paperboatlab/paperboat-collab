@@ -84,17 +84,35 @@ export function mapPresence(value: TextPresence, map: (pos: number, bias: -1 | 1
   };
 }
 
+/** A pointer and a selection on a diagram: `point` in the diagram's units, `selected` the parts' names. */
+export type CanvasPresence = { model: string; view: string; point: [number, number] | null; selected: string[] };
+
+const word = (s: unknown): s is string => typeof s === "string" && s.length <= 256;
+
+/** The same for a diagram: discard extra fields, including claimed identities. */
+export function canvasPresence(value: unknown): CanvasPresence | undefined {
+  if (!value || typeof value !== "object") return;
+  const { model, view, point, selected } = value as CanvasPresence;
+  if (!word(model) || !word(view)) return;
+  if (point !== null && !(Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))) return;
+  if (!Array.isArray(selected) || selected.length > 256 || !selected.every(word)) return;
+  return { model, view, point: point && [point[0], point[1]], selected: [...selected] };
+}
+
 type PresenceSource = Position & { path: string; by: string; name: string; color: number };
 export type TextPresenceEvent = PresenceSource & { type: "live-presence"; value: TextPresence | null };
+export type CanvasPresenceEvent = PresenceSource & { type: "live-presence"; canvas: CanvasPresence | null };
+type Said = { value: TextPresence } | { canvas: CanvasPresence };
 
 /** One relay per workspace. The host supplies the authenticated scope and
  * identity and delivers only to authorized windows displaying this document.
- * Retain routing metadata for departures, never the positions themselves. */
+ * Retain routing metadata for departures, never the positions themselves. A window has one of the two: what it has in
+ * the text, or on a diagram of it. */
 export class TextPresenceRelay {
-  private readonly active = new Map<string, { scope: Scope; source: PresenceSource }>();
-  private readonly emit: (scope: Scope, event: TextPresenceEvent) => void;
+  private readonly active = new Map<string, { scope: Scope; source: PresenceSource; on: "value" | "canvas" }>();
+  private readonly emit: (scope: Scope, event: TextPresenceEvent | CanvasPresenceEvent) => void;
 
-  constructor(emit: (scope: Scope, event: TextPresenceEvent) => void) {
+  constructor(emit: (scope: Scope, event: TextPresenceEvent | CanvasPresenceEvent) => void) {
     this.emit = emit;
   }
 
@@ -116,6 +134,13 @@ export class TextPresenceRelay {
       body.version > order.version
     )
       return;
+    // A diagram's places aren't the text's: an edit in between moves none of them.
+    if (body.canvas !== undefined) {
+      if (body.canvas === null) return this.clear(scope.window, scope.document);
+      const canvas = canvasPresence(body.canvas);
+      if (canvas) this.show(order, scope, identity, { canvas });
+      return;
+    }
     let positions: unknown = body;
     if (body.version !== order.version) {
       // A departure has no coordinates and stays valid across edits in this epoch.
@@ -139,10 +164,18 @@ export class TextPresenceRelay {
     const value = textPresence(positions, size);
     if (!value) return;
     if (!value.pointer && !value.selection) return this.clear(scope.window, scope.document);
-    const previous = this.active.get(scope.window)?.source;
+    this.show(order, scope, identity, { value });
+  }
+
+  private show(order: OrderedSession<unknown>, scope: Scope, identity: { name: string; color: number }, said: Said) {
+    const on = "canvas" in said ? "canvas" : "value";
+    const previous = this.active.get(scope.window);
     if (
       previous &&
-      (previous.path !== scope.document || previous.session !== order.id || previous.epoch !== order.epoch)
+      (previous.on !== on ||
+        previous.source.path !== scope.document ||
+        previous.source.session !== order.id ||
+        previous.source.epoch !== order.epoch)
     ) {
       this.clear(scope.window);
     }
@@ -155,15 +188,16 @@ export class TextPresenceRelay {
       name: identity.name,
       color: identity.color,
     };
-    this.active.set(scope.window, { scope, source });
-    this.emit(scope, { ...source, type: "live-presence", value });
+    this.active.set(scope.window, { scope, source, on });
+    this.emit(scope, { ...source, type: "live-presence", ...said });
   }
 
   clear(id: string, document?: string) {
     const entry = this.active.get(id);
     if (!entry || (document !== undefined && entry.source.path !== document)) return;
-    const { scope, source } = entry;
+    const { scope, source, on } = entry;
     this.active.delete(id);
-    this.emit(scope, { ...source, type: "live-presence", value: null });
+    const gone = on === "canvas" ? { canvas: null } : { value: null };
+    this.emit(scope, { ...source, type: "live-presence", ...gone });
   }
 }
