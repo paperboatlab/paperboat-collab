@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { OrderedSession } from "@paperboatlab/collab/core";
-import { mapPresence, textPresence, TextPresenceRelay, type TextPresenceEvent } from "@paperboatlab/collab/presence";
+import {
+  canvasPresence,
+  type CanvasPresenceEvent,
+  mapPresence,
+  textPresence,
+  TextPresenceRelay,
+  type TextPresenceEvent,
+} from "@paperboatlab/collab/presence";
 
 test("text and node anchors map independently and only validated positions survive", () => {
   const value = { selection: { anchor: 9, head: 3 }, pointer: { pos: 15, point: { x: 0.25, y: 1 } } };
@@ -26,7 +33,7 @@ test("text and node anchors map independently and only validated positions survi
 test("the relay binds positions to the authorized author, document and current ordered version", () => {
   const scope = { workspace: "w", document: "d", window: "a", actor: "1" };
   const order = new OrderedSession({ ...scope, session: "s", allowed: (s) => s.actor === scope.actor });
-  const events: TextPresenceEvent[] = [];
+  const events: (TextPresenceEvent | CanvasPresenceEvent)[] = [];
   const relay = new TextPresenceRelay((from, event) => {
     assert.deepEqual(from, scope);
     events.push(event);
@@ -63,7 +70,7 @@ test("pending positions follow only the sender's exact accepted prefix and a cle
   const scope = { workspace: "w", document: "d", window: "a", actor: "1" };
   const order = new OrderedSession({ ...scope, session: "s", allowed: () => true });
   const events: TextPresenceEvent[] = [];
-  const relay = new TextPresenceRelay((_, e) => events.push(e));
+  const relay = new TextPresenceRelay((_, e) => events.push(e as TextPresenceEvent));
   const identity = { name: "A", color: 1 };
   const value = { selection: { anchor: 3, head: 3 }, pointer: null };
   const base = { path: "d", session: "s", epoch: 1, version: 0 };
@@ -88,4 +95,36 @@ test("pending positions follow only the sender's exact accepted prefix and a cle
   assert.equal(events.length, 2);
   send(clear);
   assert.equal(events.at(-1)?.value, null);
+});
+
+test("a diagram pointer is relayed with its author, and replaces what that window had in the text", () => {
+  const scope = { workspace: "w", document: "d", window: "a", actor: "1" };
+  const order = new OrderedSession({ ...scope, session: "s", allowed: () => true });
+  const events: (TextPresenceEvent | CanvasPresenceEvent)[] = [];
+  const relay = new TextPresenceRelay((_, event) => events.push(event));
+  const identity = { name: "A", color: 2 };
+  const at = { path: "d", session: "s", epoch: 1, version: 0 };
+  const source = { ...identity, ...at, type: "live-presence", by: "a" };
+  const canvas = { model: "Pendulum", view: "diagram", point: [12, -4] as [number, number], selected: ["rod"] };
+  relay.receive(order, scope, identity, 4, { ...at, pointer: { pos: 1 }, selection: null });
+  relay.receive(order, scope, identity, 4, { ...at, canvas: { ...canvas, name: "other" } });
+  relay.receive(order, scope, identity, 4, { ...at, canvas: null });
+  relay.clear("a");
+  const value = { pointer: { pos: 1 }, selection: null };
+  assert.deepEqual(events, [
+    { ...source, value },
+    { ...source, value: null },
+    { ...source, canvas },
+    { ...source, canvas: null },
+  ]);
+  for (const bad of [
+    { point: [1] },
+    { point: [1, Infinity] },
+    { selected: "rod" },
+    { selected: Array(257).fill("x") },
+    { model: 3 },
+    { view: "x".repeat(257) },
+  ])
+    assert.equal(canvasPresence({ ...canvas, ...bad }), undefined);
+  assert.deepEqual(canvasPresence({ ...canvas, point: null }), { ...canvas, point: null });
 });
