@@ -129,12 +129,13 @@ export type ConnectOptions<S> = {
 };
 
 export function connect<S extends Session<unknown> = FileTextSession>(options: ConnectOptions<S>) {
-  const { path, base, actor, revoked } = options;
-  let closed = false,
+  const { path, base, revoked } = options;
+  let actor = options.actor,
+    closed = false,
     detached = false;
   const id = crypto.randomUUID();
-  const events = `${base}events?${new URLSearchParams({ ...(actor && { actor }), window: id })}`;
-  let stream = new EventSource(events);
+  const open = () => new EventSource(`${base}events?${new URLSearchParams({ ...(actor && { actor }), window: id })}`);
+  let stream = open();
   const online = () => stream.readyState === EventSource.OPEN;
   // Words that have no place in the file any more, for the page to offer as a download until the host keeps them.
   const recovery = new Set<string>();
@@ -209,7 +210,7 @@ export function connect<S extends Session<unknown> = FileTextSession>(options: C
   }
   function reconnect() {
     if (closed || stream.readyState !== EventSource.CLOSED || navigator.onLine === false) return;
-    stream = new EventSource(events);
+    stream = open();
     listen();
   }
   window.addEventListener("offline", disconnect);
@@ -252,8 +253,13 @@ export function connect<S extends Session<unknown> = FileTextSession>(options: C
       if (!closed) session.show();
       return false;
     },
-    /** After signing in again: opens the stream anew and joins with what was typed. */
-    resume: reconnect,
+    /** After signing in again: opens the stream anew and joins with what was typed. `as` is the actor the host knows
+     *  them by now, since a sign-in can make a new one. */
+    resume(as?: string) {
+      actor = as ?? actor;
+      disconnect();
+      reconnect();
+    },
     close() {
       if (closed) return;
       closed = true;
