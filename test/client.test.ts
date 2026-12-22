@@ -13,7 +13,8 @@ const path = "Models/Pendulum.mo";
 /** A host over a file in memory, and the browser's stream, routes and socket to it. */
 function browser(t: TestContext, text: string) {
   const disk = { text };
-  const server = { up: true, signedIn: true, host: undefined as unknown as LiveFile };
+  // `actor`: who is signed in; a new sign-in is a new one
+  const server = { up: true, signedIn: true, actor: "first", host: undefined as unknown as LiveFile };
   const streams = new Map<string, Stream>();
   const restart = () => {
     server.host = liveFile({
@@ -42,9 +43,12 @@ function browser(t: TestContext, text: string) {
     onopen?: () => void;
     private readonly id: string;
     constructor(url: string) {
-      this.id = new URL(url, "http://host/").searchParams.get("window") as string;
+      const query = new URL(url, "http://host/").searchParams;
+      this.id = query.get("window") as string;
+      // the host refuses the stream to another than who is signed in
+      const actor = query.get("actor");
       queueMicrotask(() => {
-        if (server.up && server.signedIn) {
+        if (server.up && server.signedIn && (actor === null || actor === server.actor)) {
           this.readyState = 1;
           streams.set(this.id, this);
           this.onopen?.();
@@ -106,8 +110,12 @@ function browser(t: TestContext, text: string) {
     say(event: object) {
       for (const stream of streams.values()) stream.onmessage?.({ data: JSON.stringify(event) } as MessageEvent);
     },
-    async page(revoked: () => void = () => {}, heard?: (event: Record<string, unknown>) => boolean | undefined) {
-      const page = connect({ path, base: "live/", revoked, event: heard });
+    async page(
+      revoked: () => void = () => {},
+      heard?: (event: Record<string, unknown>) => boolean | undefined,
+      actor?: string,
+    ) {
+      const page = connect({ path, base: "live/", actor, revoked, event: heard });
       pages.push(page);
       await until(() => page.session.status().joined);
       return page;
@@ -228,6 +236,21 @@ test("after the share was started again, what was typed waits and goes once they
   assert.equal(host.disk.text, "model A\nend A;\n");
   host.server.signedIn = true;
   a.resume();
+  await until(() => host.disk.text === "model A\n  Real x;\nend A;\n");
+  assert.equal(a.session.text, host.disk.text);
+});
+
+test("a new sign-in is a new actor, and what was typed goes as them", async (t) => {
+  const host = browser(t, "model A\nend A;\n");
+  let revoked = 0;
+  const a = await host.page(() => revoked++, undefined, "first");
+  host.server.signedIn = false;
+  host.drop();
+  await until(() => revoked > 0);
+  editor(a).change(8, 8, "  Real x;\n");
+  host.server.signedIn = true;
+  host.server.actor = "second";
+  a.resume("second");
   await until(() => host.disk.text === "model A\n  Real x;\nend A;\n");
   assert.equal(a.session.text, host.disk.text);
 });
