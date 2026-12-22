@@ -18,6 +18,8 @@
     "./rich-text": "./dist/rich-text.js",
     "./rich-text/presence": "./dist/rich-text-presence.js",
     "./code": "./dist/code.js",
+    "./text": "./dist/text.js",
+    "./file": "./dist/file.js",
     "./canvas": "./dist/canvas.js",
     "./rich-text/server": "./dist/steps.js"
   },
