@@ -1,0 +1,269 @@
+// A page's side of one shared text file: its session with the host, the edits its view makes and their history, and
+// the stream and socket that carry them.
+import { invertedEffects, isolateHistory } from "@codemirror/commands";
+import { type ChangeDesc, EditorState, type Extension, StateEffect, Transaction } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
+import type { CodeChange } from "./code.js";
+import { DocumentSession } from "./document.js";
+import { type Break, type FileText, fileText, formatted, mapBreak } from "./text.js";
+import type { Ask, LiveOptions, Session } from "./transport.js";
+import { SessionSocket } from "./websocket.js";
+
+export class FileTextSession extends DocumentSession<FileText, CodeChange> {
+  constructor(options: LiveOptions) {
+    super(options, fileText);
+  }
+  /** The changes typed here that the host hasn't taken yet. */
+  get pendingChanges() {
+    return this.live.unconfirmed.map(({ change }) => (change instanceof Transaction ? change.changes : change));
+  }
+  /** The length of the text the host has. */
+  get confirmedLength() {
+    return this.live.base.editor.doc.length;
+  }
+  // Another's insert can separate a CR and an LF which touched only here. The host's order of line ends holds, and
+  // the change that updates the view stays as it is, with its history.
+  protected receive(steps: unknown[]) {
+    const update = super.receive(steps);
+    if (update?.tr.unconfirmed.length) {
+      const { base, current, unconfirmed } = update.tr;
+      const ordered = unconfirmed.reduce((state, { change }) => fileText.apply(state, change, "peer"), base);
+      update.tr.current = { ...current, endings: ordered.endings, eol: ordered.eol };
+    }
+    return update;
+  }
+}
+
+// History maps effects in the edited document. Deleted breaks belong to the result of the inverse, which may be much
+// longer than that document.
+const restore = StateEffect.define<{ inverse: ChangeDesc; breaks: Break[] }>({
+  map({ inverse, breaks }, mapping) {
+    if (inverse.length !== mapping.length) return;
+    const before = mapping.mapDesc(inverse, true);
+    const moved: Break[] = [];
+    for (const entry of breaks) {
+      const next = mapBreak(entry, before);
+      if (next) moved.push(next);
+    }
+    if (moved.length) return { inverse: inverse.mapDesc(mapping), breaks: moved };
+  },
+});
+
+/** For the view's editor, beside its `history()`: sends what this person types, and keeps the line ends an undo has to
+ *  bring back. Changes marked remote are the others' and are neither sent nor undone. */
+export function fileTextHistory(session: FileTextSession): Extension {
+  return [
+    // An inverse carrying deleted line ends stays apart from typing groups, so its mapping always starts at the same
+    // history boundary.
+    EditorState.transactionExtender.of((tr) => {
+      if (!tr.docChanged || tr.annotation(Transaction.remote)) return null;
+      const doc = tr.startState.doc;
+      let separate = false;
+      tr.changes.iterChangedRanges((from, to) => {
+        const first = doc.lineAt(from).number;
+        if (first !== doc.lineAt(to).number || (first > 1 && session.state.endings[first - 2] === "\r"))
+          separate = true;
+      });
+      return separate ? { annotations: isolateHistory.of("full") } : null;
+    }),
+    invertedEffects.of((tr) => {
+      const breaks: Break[] = [];
+      const doc = tr.startState.doc,
+        endings = session.state.endings;
+      tr.changes.iterChangedRanges((from, to) => {
+        // the CR before, too: removing text can join it with an LF
+        const first = doc.lineAt(from).number;
+        if (first > 1 && endings[first - 2] === "\r") breaks.push([doc.line(first - 1).to, "\r"]);
+        for (let i = first; i < doc.lineAt(to).number; i++) breaks.push([doc.line(i).to, endings[i - 1]]);
+      });
+      return breaks.length ? [restore.of({ inverse: tr.changes.invertedDesc, breaks })] : [];
+    }),
+    EditorView.updateListener.of((u) => {
+      for (const tr of u.transactions) {
+        if (!tr.docChanged || tr.annotation(Transaction.remote)) continue;
+        const breaks: Break[] = [];
+        tr.changes.iterChanges((_a, _b, from, _to, text) => {
+          for (let n = 1; n < text.lines; n++) breaks.push([from + text.line(n).to, session.state.eol]);
+        });
+        for (const e of tr.effects) if (e.is(restore)) for (const entry of e.value.breaks) breaks.push(entry);
+        session.edit(formatted(tr.changes, breaks));
+      }
+    }),
+  ];
+}
+
+/** Puts what others change into the view's editor; `reset` when the view has to be made again. */
+export function followView(session: FileTextSession, view: () => EditorView | null, reset: () => void) {
+  return session.watch(() => {
+    const v = view(),
+      delta = session.state.delta;
+    if (!v || !delta || delta.length !== v.state.doc.length || !delta.apply(v.state.doc).eq(session.state.editor.doc))
+      return reset();
+    try {
+      v.dispatch({
+        changes: delta,
+        filter: false,
+        annotations: [Transaction.remote.of(true), Transaction.addToHistory.of(false)],
+      });
+    } catch {
+      // a failed view update must not leave the previous text labelled Saved
+      reset();
+    }
+  });
+}
+
+export type ConnectOptions<S> = {
+  /** The file, as the host names it. */
+  path: string;
+  /** Where the live routes are, relative to the page: `live/`. */
+  base: string;
+  /** Who is signed in; the host refuses the stream to another. */
+  actor?: string;
+  /** The host no longer answers this person: signed out, or the share was started again. What was typed stays here;
+   *  `resume` takes it up once they have signed in again. */
+  revoked(): void;
+  /** For a document that isn't a file's text: its session. It hands `keep` the words it had to give up. */
+  open?(options: LiveOptions, keep: (words: string | null | undefined) => void): S;
+  /** An event of the host that isn't the session's; true when it was taken. */
+  event?(event: Record<string, unknown>): boolean | undefined;
+};
+
+export function connect<S extends Session<unknown> = FileTextSession>(options: ConnectOptions<S>) {
+  const { path, base, actor, revoked } = options;
+  let closed = false,
+    detached = false;
+  const id = crypto.randomUUID();
+  const events = `${base}events?${new URLSearchParams({ ...(actor && { actor }), window: id })}`;
+  let stream = new EventSource(events);
+  const online = () => stream.readyState === EventSource.OPEN;
+  // Words that have no place in the file any more, for the page to offer as a download until the host keeps them.
+  const recovery = new Set<string>();
+  const listeners = new Set<() => void>();
+  const changed = () => {
+    for (const listener of listeners) listener();
+  };
+  // Recovery writes are serial: note displaced words before they are queued, so that a second loss while the first is
+  // being written is offered too.
+  const remember = (words: string | null | undefined) => {
+    if (words == null || recovery.has(words)) return;
+    recovery.add(words);
+    changed();
+  };
+
+  const fallback: Ask = async (route, body, keepalive) => {
+    if (closed) throw new Error("Session closed");
+    if (route === "keep" && typeof body.text === "string") remember(body.text);
+    const response = await fetch(base + route, {
+      method: "POST",
+      body: JSON.stringify(body),
+      headers: { "content-type": "application/json" },
+      keepalive,
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!closed && (response.status === 401 || response.status === 403)) revoked();
+    const answer = await response.json();
+    // the host has no stream for this window (it was started again): open one and ask later
+    if (!closed && response.status === 409 && answer?.missingWindow) {
+      disconnect();
+      reconnect();
+      throw new Error("Rejoining window");
+    }
+    if (response.ok) {
+      if (route === "join") detached = false;
+      if (route === "leave") detached = answer?.saved !== false;
+      if (!closed && route === "keep" && answer?.kept === true && recovery.delete(body.text as string)) changed();
+    }
+    return { status: response.status, body: answer };
+  };
+  const socket = new SessionSocket({
+    online,
+    fallback,
+    connect: () => {
+      const url = new URL(`${base}socket?window=${id}`, location.href);
+      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+      return new WebSocket(url);
+    },
+    onEvent: (e) => session.event(e),
+    recover: () => session.again(),
+  });
+  const own: LiveOptions = { path, window: id, ask: socket.ask, connected: online, text: "" };
+  const session = (options.open?.(own, remember) ?? new FileTextSession(own)) as S;
+  function listen() {
+    stream.onmessage = (message: MessageEvent) => {
+      const event = JSON.parse(message.data);
+      if (event.type === "revoked") return revoked();
+      if (!options.event?.(event)) session.event(event);
+    };
+    stream.onerror = () => {
+      session.away();
+      socket.close();
+      if (stream.readyState === EventSource.CLOSED) revoked();
+    };
+    stream.onopen = () => session.again();
+  }
+  listen();
+  function disconnect() {
+    session.away();
+    stream.close();
+    socket.close();
+  }
+  function reconnect() {
+    if (closed || stream.readyState !== EventSource.CLOSED || navigator.onLine === false) return;
+    stream = new EventSource(events);
+    listen();
+  }
+  window.addEventListener("offline", disconnect);
+  window.addEventListener("online", reconnect);
+  const retry = setInterval(() => {
+    if (online() && session.status().away) session.again();
+  }, 1500);
+
+  return {
+    session,
+    /** Also the presence channel. */
+    socket,
+    id,
+    recovery,
+    /** Also hears a recovery text appear or be kept, which changes no status. */
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      const off = session.subscribe(listener);
+      return () => {
+        listeners.delete(listener);
+        off();
+      };
+    },
+    /** Leaves the file. False when something is not written yet: the window stays on it. */
+    async depart() {
+      await session.part();
+      const status = session.status();
+      if (
+        detached &&
+        !closed &&
+        !status.away &&
+        !status.off &&
+        !status.gone &&
+        !session.pending &&
+        status.head === "saved"
+      ) {
+        await session.close();
+        return !closed;
+      }
+      if (!closed) session.show();
+      return false;
+    },
+    /** After signing in again: opens the stream anew and joins with what was typed. */
+    resume: reconnect,
+    close() {
+      if (closed) return;
+      closed = true;
+      clearInterval(retry);
+      window.removeEventListener("offline", disconnect);
+      window.removeEventListener("online", reconnect);
+      stream.close();
+      socket.close();
+      void session.close(true);
+    },
+  };
+}
+export type Connection<S extends Session<unknown> = FileTextSession> = ReturnType<typeof connect<S>>;
