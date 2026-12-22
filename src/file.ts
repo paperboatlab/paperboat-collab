@@ -99,6 +99,16 @@ const textFile: FileFormat<FileText, CodeChange> = {
   change: between,
 };
 
+/** Whether `next` has every line of `was`, in order: going from one to the other takes nothing out. */
+function keepsAll(was: string, next: string) {
+  const lines = next.split("\n");
+  let at = 0;
+  return was.split("\n").every((line) => {
+    at = lines.indexOf(line, at) + 1;
+    return at > 0;
+  });
+}
+
 /** The live copy of one file: of its text, or of the document `format` reads in it. */
 export function liveFile<S = FileText, O = CodeChange>(o: LiveFileOptions & { format?: FileFormat<S, O> }) {
   const format = o.format ?? (textFile as unknown as FileFormat<S, O>);
@@ -114,7 +124,9 @@ export function liveFile<S = FileText, O = CodeChange>(o: LiveFileOptions & { fo
   let raw = o.read(),
     state = format.read(raw),
     written = 0,
-    sequence = 0;
+    sequence = 0,
+    // a page's step was taken: the text holds what people typed
+    typed = false;
   const head = () => ({
     path: o.path,
     session: order.id,
@@ -149,11 +161,15 @@ export function liveFile<S = FileText, O = CodeChange>(o: LiveFileOptions & { fo
     return true;
   }
 
-  /** Takes in what the file holds now. Throws when it can't be read, or an unwritten draft can't be kept. */
+  /** Takes in what the file holds now. Throws when it can't be read, or what would be lost can't be kept. */
   function refresh() {
     const next = o.read();
-    if (next === raw || fold(next)) return;
-    if (written !== order.version && !keep(adapter.write(state))) throw new Error("Recovery unavailable");
+    if (next === raw) return;
+    // Nothing typed leaves without a copy: neither a draft the file doesn't have, nor a line this change takes out of
+    // a text people typed in (a program saving what it had read before they did).
+    const loses = written !== order.version || (typed && !keepsAll(format.serialize(state), next));
+    if (loses && !keep(adapter.write(state))) throw new Error("Recovery unavailable");
+    if (fold(next)) return;
     state = format.read(next);
     raw = next;
     order.reset();
@@ -220,6 +236,7 @@ export function liveFile<S = FileText, O = CodeChange>(o: LiveFileOptions & { fo
     }
     switch (result.kind) {
       case "accepted":
+        typed = true;
         o.emit({ type: "live-steps", ...head(), from: result.from, steps: b.steps }, scope.window);
         persist();
         return reply(200, { ...order.position, version: result.version });
