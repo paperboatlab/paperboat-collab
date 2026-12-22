@@ -94,9 +94,15 @@ function wordBefore(doc: Node, pos: number) {
  * Puts `mine` on `tr` again, each step where it still fits, and makes the history follow (settle). `tr` has taken
  * what was typed here back, and has the others' steps on it. `lost`: the note's text before this, when words typed
  * here have no place any more (somebody else deleted the paragraph they stood in: the session keeps them as a
- * version).
+ * version). `reopened`: a new session on the server, which has read the note from its file.
  */
-function again(state: EditorState, tr: Transaction, mine: Unconfirmed[], source: "steps" | "snapshot" | "kept") {
+function again(
+  state: EditorState,
+  tr: Transaction,
+  mine: Unconfirmed[],
+  source: "steps" | "snapshot" | "kept",
+  reopened = false,
+) {
   const n = mine.length,
     server = tr.doc,
     maps = tr.mapping.maps,
@@ -104,37 +110,53 @@ function again(state: EditorState, tr: Transaction, mine: Unconfirmed[], source:
     pairs: number[] = [],
     starts: number[] = [],
     rebased: Unconfirmed[] = [];
-  let lost = false;
+  let lost = false,
+    spaced = false; // a space was put back: a step of its own, which none took back
   for (let k = 0; k < n; k++) {
     // step k was made on the note as it was after the first k steps: from there, all that came after them in this
     // transaction takes it to where it goes on again; what one of them took back, its pair puts back
     const { step: original, undoText } = mine[k],
-      mapping = new Mapping(maps, pairs, n - k, maps.length),
-      steps = undoText && original instanceof ReplaceStep ? undoRanges(original, mapping) : [original.map(mapping)];
+      here = () => new Mapping(maps, pairs, n - k, maps.length);
+    let mapping = here();
     starts.push(tr.steps.length);
-    // Another insertion can split a word between its already sent prefix and the letters
-    // still waiting here. Both insertions fit, but only a version can keep the intact word.
     if (
       original instanceof ReplaceStep &&
       original.from === original.to &&
-      /^\S/.test(original.slice.content.firstChild?.text ?? "") &&
-      /\S$/.test(tr.docs[n - 1 - k].resolve(original.from).nodeBefore?.text ?? "")
+      /^\S/.test(original.slice.content.firstChild?.text ?? "")
     ) {
-      const left = mapping.mapResult(original.from, -1),
+      const typed = tr.docs[n - 1 - k],
+        before = typed.resolve(original.from).nodeBefore?.text ?? "",
         right = mapping.map(original.from, 1);
-      // Even an acknowledged prefix may never have reached disk. A snapshot diff can
-      // match just its last letters, leaving the insertion point in a different word.
-      if (
-        source !== "steps" &&
-        (left.deleted ||
-          left.pos !== right ||
-          wordBefore(tr.docs[n - 1 - k], original.from) !== wordBefore(tr.doc, right))
-      ) {
-        lost = true;
-        continue;
+      // Another insertion can split a word between its already sent prefix and the letters
+      // still waiting here. Both insertions fit, but only a version can keep the intact word.
+      if (/\S$/.test(before)) {
+        const left = mapping.mapResult(original.from, -1);
+        // Even an acknowledged prefix may never have reached disk. A snapshot diff can
+        // match just its last letters, leaving the insertion point in a different word.
+        if (
+          source !== "steps" &&
+          (left.deleted || left.pos !== right || wordBefore(typed, original.from) !== wordBefore(tr.doc, right))
+        ) {
+          lost = true;
+          continue;
+        }
+        if (left.pos !== right) lost = true;
+      } else if (source !== "steps" && /\S$/.test(tr.doc.resolve(right).nodeBefore?.text ?? "")) {
+        // The word began here and would now join the one before it. A file drops a paragraph's closing
+        // spaces, so a new session may have lost the one typed here: it goes back in ahead of the word.
+        // Else only a version can keep the two words apart.
+        const space = reopened ? /\s+$/.exec(before)?.[0] : undefined,
+          step = space && new ReplaceStep(right, right, typed.slice(original.from - space.length, original.from));
+        if (!step || !put(tr, step)) {
+          lost = true;
+          continue;
+        }
+        rebased.push({ step, inverted: step.invert(tr.docs[tr.steps.length - 1]) });
+        spaced = true;
+        mapping = here();
       }
-      if (left.pos !== right) lost = true;
     }
+    const steps = undoText && original instanceof ReplaceStep ? undoRanges(original, mapping) : [original.map(mapping)];
     for (const step of steps) {
       if (!step || !put(tr, step)) {
         lost = lost || puts(original);
@@ -151,7 +173,7 @@ function again(state: EditorState, tr: Transaction, mine: Unconfirmed[], source:
   if (lost && state.selection.empty && mapping.mapResult(state.selection.head, -1).deleted)
     tr.setMeta("liveLostCaret", true);
   if (source === "kept") resetHistory(state, tr, server, rebased);
-  else settle(state, tr, mine, pairs, starts);
+  else settle(state, tr, mine, pairs, starts, spaced);
   return { rebased, lost: lost ? options(state).serialize(state.doc) : null };
 }
 
@@ -159,21 +181,28 @@ function again(state: EditorState, tr: Transaction, mine: Unconfirmed[], source:
  * The history follows the note, so that Ctrl Z still takes back what was typed here, and only that. When the end of
  * the undo list is what is still to be sent (fits), ProseMirror's own rebasing moves it on: its last steps are
  * replaced by the ones that went on again, with the others' maps before them. Else (an undo or redo changed the
- * lists while steps were unsent) both lists are moved on over the whole transaction, each step knowing the one it
- * took back.
+ * lists while steps were unsent, or `spaced`) both lists are moved on over the whole transaction, each step knowing
+ * the one it took back.
  */
-function settle(state: EditorState, tr: Transaction, mine: Unconfirmed[], pairs: number[], starts: number[]) {
+function settle(
+  state: EditorState,
+  tr: Transaction,
+  mine: Unconfirmed[],
+  pairs: number[],
+  starts: number[],
+  spaced: boolean,
+) {
   const h = historyOf(state);
   if (!h) return;
   const { done, undone, prevRanges, prevTime, prevComposition } = h.hist;
   const next =
-    mine.length && fits(done, mine)
+    !spaced && mine.length && fits(done, mine)
       ? done.rebased({ mapping: new Mapping(tr.mapping.maps, pairs), steps: tr.steps, docs: tr.docs }, mine.length)
       : over(done, tr, pairs);
   tr.setMeta(h.key, {
     historyState: new h.hist.constructor(
       next,
-      mine.some((u) => u.undoText) && fits(undone, mine)
+      !spaced && mine.some((u) => u.undoText) && fits(undone, mine)
         ? redoAfterUndo(undone, tr, starts, pairs)
         : over(undone, tr, pairs),
       prevRanges && moved(prevRanges, tr.mapping),
@@ -313,7 +342,7 @@ export function resync(
   if (!came && kept === undefined)
     return { tr: state.tr.setMeta("addToHistory", false).setMeta(liveKey, joined(mine)), lost: null };
   for (const s of came?.steps ?? []) out.step(s);
-  const { rebased, lost } = again(state, out, mine, kept === undefined ? "snapshot" : "kept");
+  const { rebased, lost } = again(state, out, mine, kept === undefined ? "snapshot" : "kept", reopened);
   out.setMeta("addToHistory", false).setMeta(liveKey, joined(rebased));
   return { tr: out, lost };
 }
