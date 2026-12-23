@@ -157,9 +157,9 @@ function editor(page: Connection) {
   const dispatch = (tr: Transaction) => {
     state = tr.state;
     for (const listener of state.facet(EditorView.updateListener))
-      listener({ transactions: [tr] } as unknown as ViewUpdate);
+      listener({ transactions: [tr], view } as unknown as ViewUpdate);
   };
-  return {
+  const view = {
     get state() {
       return state;
     },
@@ -168,6 +168,7 @@ function editor(page: Connection) {
       dispatch(state.update({ changes: { from, to, insert }, userEvent: "input" }));
     },
   };
+  return view;
 }
 
 test("two pages type into one file and both see it", async (t) => {
