@@ -119,7 +119,8 @@ export abstract class Session<T> {
   private readonly keepMs: number;
   private joined = false;
   private session?: string;
-  // Only the last request in flight could have reached disk without an answer.
+  // Only the last request in flight could have reached disk without an answer. It stays here until one says what became
+  // of its steps.
   private sending?: { first: object; batch: string; count: number; epoch: number; version: number };
   /** Events can arrive on the stream before the HTTP reply that gives us their starting document. */
   private early: Record<string, unknown>[] = [];
@@ -864,10 +865,19 @@ export abstract class Session<T> {
   /** One request with what waits here. Whether to go on. */
   private async once(): Promise<boolean> {
     const live = this.live,
-      mine = this.encode(STEPS);
+      mine = this.encode(STEPS),
+      last = this.sending;
     let r: Answer;
     const session = this.session;
-    const batch = crypto.getRandomValues(new Uint32Array(4)).join("-");
+    // The same steps on the same base keep their name: the server knows a batch it has already taken.
+    const batch =
+      last &&
+      last.first === live.unconfirmed[0] &&
+      last.count === mine.length &&
+      last.epoch === live.epoch &&
+      last.version === live.version
+        ? last.batch
+        : crypto.getRandomValues(new Uint32Array(4)).join("-");
     const sent = {
       first: live.unconfirmed[0],
       batch,
@@ -905,13 +915,16 @@ export abstract class Session<T> {
       }
       return true;
     }
+    if (r.status === 409 && interval(b)) return this.missed(b);
+    if (r.status === 409 && b.resync && snapshot(b)) return this.given(b);
+    // Any other answer is about this copy of the request alone. A browser sends a request again when the connection closes
+    // before an answer comes, so the server may have taken an earlier copy: the batch is still in question.
+    this.sending = sent;
     // a route is writing the workspace's files, or this window has sent more than a person could type: wait, then go on
     if ((r.status === 409 && b.busy) || r.status === 429) {
       await this.wait(r.status === 429 ? this.slowMs : this.busyMs);
       return true;
     }
-    if (r.status === 409 && interval(b)) return this.missed(b);
-    if (r.status === 409 && b.resync && snapshot(b)) return this.given(b);
     // the window's stream is closed on the server, or it isn't in the document any more: it joins again
     if (r.status === 409) {
       void this.settle();
