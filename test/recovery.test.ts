@@ -172,6 +172,150 @@ for (const [name, editor] of Object.entries(editors)) {
   });
 }
 
+test("a window told to join again while its join is on the way joins once more", async () => {
+  // the server takes a window out of the document when its old stream ends, which can be after it answered this join
+  let joins = 0,
+    answer!: () => void;
+  const first = new Promise<void>((done) => (answer = done));
+  const page = rich({
+    path: "note",
+    window: "window",
+    text: "red",
+    connected: () => true,
+    later: (f) => setImmediate(f),
+    async ask() {
+      if (++joins === 1) await first;
+      return { status: 200, body: { session: "one", epoch: 1, version: 0, text: "red", saved: true, sequence: 0 } };
+    },
+  });
+  page.client.start();
+  await turn();
+  page.client.again();
+  page.client.again();
+  await turn();
+  assert.equal(joins, 1);
+  answer();
+  await turn();
+  await turn();
+  assert.equal(joins, 2);
+  assert.equal(page.client.status().head, "saved");
+});
+
+test("a window told to join again while parked is in the document when it shows again", async () => {
+  let joins = 0,
+    answer!: () => void;
+  const first = new Promise<void>((done) => (answer = done));
+  const page = rich({
+    path: "note",
+    window: "window",
+    text: "red",
+    connected: () => true,
+    later: (f) => setImmediate(f),
+    async ask(route) {
+      if (route === "join" && ++joins === 1) await first;
+      return { status: 200, body: { session: "one", epoch: 1, version: 0, text: "red", saved: true, sequence: 0 } };
+    },
+  });
+  page.client.start();
+  await turn();
+  void page.client.part();
+  page.client.again();
+  page.client.show();
+  answer();
+  for (let i = 0; i < 4; i++) await turn();
+  assert.equal(joins, 2);
+});
+
+test("a window whose keep is refused because the host doesn't have it in the document joins again", async () => {
+  // no new stream tells it: only the refusal does
+  let session = "one",
+    text = "red",
+    inside = false,
+    joins = 0;
+  const kept: string[] = [],
+    jobs: (() => void)[] = [];
+  const page = rich({
+    path: "note",
+    window: "window",
+    text,
+    connected: () => true,
+    later: (f) => jobs.push(f),
+    async ask(route, body) {
+      const ok = (body: Record<string, unknown>) => ({ status: 200, body });
+      if (route === "join") {
+        // the host takes the window out again after it answered the second join
+        inside = ++joins !== 2;
+        return ok({ session, epoch: 1, version: 0, text, saved: true, sequence: 0 });
+      }
+      if (route === "steps") throw new Error("offline");
+      if (!inside) return { status: 409, body: { error: "the note is not open in this window" } };
+      kept.push(String(body.text));
+      return ok({ kept: true });
+    },
+  });
+  const tick = async () => {
+    await turn();
+    for (const job of jobs.splice(0)) job();
+    await turn();
+  };
+  page.client.start();
+  await tick();
+  page.type("draft ");
+  await tick();
+  // the host started again, on a file that another program wrote
+  session = "two";
+  text = "other";
+  page.client.again();
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(kept, ["draft red"]);
+  assert.equal(joins, 3);
+  assert.equal(page.client.status().head, "saved");
+});
+
+test("a join answered while the document is being begun again leaves no save unheard", async () => {
+  const host = { session: "one", epoch: 1, version: 0, text: "red", sequence: 0, saved: true };
+  let kept!: () => void;
+  const keeping = new Promise<void>((done) => (kept = done));
+  const jobs: (() => void)[] = [];
+  const page = rich({
+    path: "note",
+    window: "window",
+    text: "red",
+    connected: () => true,
+    later: (f) => jobs.push(f),
+    async ask(route) {
+      const ok = (body: Record<string, unknown>) => ({ status: 200, body });
+      if (route === "join") return ok({ ...host });
+      if (route === "steps") return { status: 409, body: { ...host, resync: true } };
+      await keeping;
+      return ok({ kept: true });
+    },
+  });
+  const tick = async () => {
+    await turn();
+    for (const job of jobs.splice(0)) job();
+    await turn();
+  };
+  page.client.start();
+  await tick();
+  // another program writes the file; the page keeps its words before it takes that text
+  Object.assign(host, { epoch: 2, text: "other" });
+  page.type("draft ");
+  await tick();
+  // others write on, and the page joins again while it is still keeping them
+  Object.assign(host, { version: 1, text: "other more", sequence: 3 });
+  page.client.again();
+  await tick();
+  const at = { path: "note", session: "one", epoch: 2 };
+  const step = { stepType: "replace", from: 6, to: 6, slice: { content: [{ type: "text", text: " more" }] } };
+  page.client.event({ ...at, type: "live-steps", from: 1, version: 1, steps: [step] });
+  page.client.event({ ...at, type: "live-saved", version: 1, sequence: 3 });
+  kept();
+  for (let i = 0; i < 4; i++) await tick();
+  assert.equal(page.client.text, "other more");
+  assert.equal(page.client.status().head, "saved");
+});
+
 test("a matching written prefix keeps its pending tail and undo without a recovery copy", async () => {
   const { client, host, versions, type, tick, restart } = fixture(rich);
   await tick();
