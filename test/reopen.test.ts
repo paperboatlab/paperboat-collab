@@ -50,7 +50,10 @@ async function run(t: TestContext, seed: number) {
   const kept: string[] = [],
     typed: string[] = [],
     /** Requests, answers and stream ends on their way, in no order among themselves. */
-    wire: (() => void)[] = [];
+    wire: (() => void)[] = [],
+    // Malachite's host takes a copy only under the session it has now
+    strict = seed % 2 === 0;
+  let current: unknown;
   const host = serveLive({
     workspace: "hub",
     may: () => true,
@@ -90,9 +93,17 @@ async function run(t: TestContext, seed: number) {
             const sent = JSON.parse(JSON.stringify(body));
             wire.push(() => {
               const window = host.window(id, who);
+              const other = strict && route === "keep" && sent.session !== current;
               const answer = JSON.parse(
-                JSON.stringify("refused" in window ? window.refused : window.post(route, sent)),
+                JSON.stringify(
+                  "refused" in window
+                    ? window.refused
+                    : other
+                      ? { status: 409, body: { join: true } }
+                      : window.post(route, sent),
+                ),
               );
+              if (route === "join" && answer.body?.session) current = answer.body.session;
               const lost = roll(20) === 0;
               wire.push(() => (lost || answer.body?.missingWindow ? reject(new Error("no answer")) : resolve(answer)));
             });

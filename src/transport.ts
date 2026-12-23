@@ -838,9 +838,11 @@ export abstract class Session<T> {
   // ── words that have no place in the document any more ──
 
   /** Kept as a version of their own, before the change that took their place. */
-  private async keep(version: number | undefined, text: string): Promise<boolean> {
+  private async keep(at: number | undefined, text: string): Promise<boolean> {
+    const session = this.hosts,
+      version = session === this.session ? at : undefined; // a place in this page's session is none in the host's new one
     try {
-      const r = await this.ask("keep", { window: this.window, path: this.path, session: this.hosts, version, text });
+      const r = await this.ask("keep", { window: this.window, path: this.path, session, version, text });
       // the server doesn't have this window in the document: it joins again, and the words are asked for once more
       if (r.status === 409 && !r.body?.busy) void this.rejoin();
       return r.status === 200 && r.body?.kept === true;

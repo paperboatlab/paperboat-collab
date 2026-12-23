@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as turn } from "node:timers/promises";
-import { Schema } from "prosemirror-model";
+import { Schema, Slice } from "prosemirror-model";
+import { ReplaceStep } from "prosemirror-transform";
 import { canvas } from "@paperboatlab/collab/canvas";
 import { code } from "@paperboatlab/collab/code";
 import { RichTextSession, undo } from "@paperboatlab/collab/rich-text";
@@ -481,6 +482,67 @@ for (const [name, text] of Object.entries(replaced)) {
     for (const version of versions) assert.equal(version, draft);
   });
 }
+
+test("a copy no version could be made of before a restart is asked for without its old place", async () => {
+  const jobs: (() => void)[] = [],
+    copies: Record<string, unknown>[] = [];
+  const host = { session: "one", version: 0, text: "alpha\nbeta", room: false };
+  const client = new RichTextSession(
+    {
+      path: "note",
+      window: "window",
+      text: host.text,
+      connected: () => true,
+      later: (f) => jobs.push(f),
+      async ask(route, body) {
+        if (route === "join") return { status: 200, body: { ...host, epoch: 1, saved: true } };
+        if (route !== "keep") throw new Error("offline");
+        if (body.session !== host.session) return { status: 409, body: { join: true } };
+        copies.push(body);
+        return { status: 200, body: { kept: host.room } };
+      },
+    },
+    {
+      snapshot: ({ text }) =>
+        schema.node(
+          "doc",
+          null,
+          text.split("\n").map((line) => schema.node("paragraph", null, schema.text(line))),
+        ),
+      serialize: (doc) => doc.textBetween(0, doc.content.size, "\n"),
+    },
+  );
+  const tick = async () => {
+    await turn();
+    for (const job of jobs.splice(0)) job();
+    await turn();
+  };
+  client.start();
+  await turn();
+  client.apply(client.state.tr.insertText("mine", 9));
+  // somebody else deletes the paragraph that was typed in
+  const steps = [new ReplaceStep(7, 13, Slice.empty).toJSON()];
+  client.event({ type: "live-steps", path: "note", session: "one", epoch: 1, from: 1, version: 1, steps });
+  await tick();
+  assert.equal(copies.at(-1)?.version, 0, "in its own session it has a place");
+  client.apply(client.state.tr.insertText("more", 3));
+  await turn();
+  client.away();
+  Object.assign(host, { session: "two", text: "other" });
+  copies.length = 0;
+  client.again();
+  for (let i = 0; i < 4; i++) await tick();
+  assert.ok(copies.length > 1);
+  assert.deepEqual(
+    copies.filter((copy) => copy.version !== undefined),
+    [],
+  );
+  host.room = true;
+  for (let i = 0; i < 4; i++) await tick();
+  assert.equal(client.text, "other");
+  for (const text of ["alpha\nbmineeta", "almorepha"]) assert.ok(copies.some((copy) => copy.text === text));
+  assert.equal(client.pending, false);
+});
 
 for (const [name, editor] of Object.entries(editors)) {
   test(`${name} goes on under a document's new name: it asks for that one and hears that one`, async () => {
