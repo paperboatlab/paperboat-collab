@@ -1,8 +1,8 @@
 // Rebase local steps over peer operations and remap selection and both history branches.
 import { type Node, Slice } from "prosemirror-model";
 import { isHistoryTransaction } from "prosemirror-history";
-import { EditorState, Plugin, PluginKey, type Transaction } from "prosemirror-state";
-import { Mapping, ReplaceAroundStep, ReplaceStep, Step, Transform } from "prosemirror-transform";
+import { EditorState, Plugin, PluginKey, TextSelection, type Transaction } from "prosemirror-state";
+import { type Mappable, Mapping, ReplaceAroundStep, ReplaceStep, Step, Transform } from "prosemirror-transform";
 import type { EditorProps, EditorView } from "prosemirror-view";
 import { type Branch, type Item, historyOf, over, undoRanges, ownHistory } from "./history.js";
 import { towards } from "./towards.js";
@@ -12,8 +12,9 @@ export type { Theirs } from "./transport.js";
 export { towards } from "./towards.js";
 export * from "./history.js";
 
-/** A step made here that the server hasn't taken yet, and the step that takes it back. */
-export type Unconfirmed = { step: Step; inverted: Step; undoText?: boolean };
+/** A step made here that the server hasn't taken yet, and the step that takes it back. `goesOn`: it typed on from the
+ *  last letter typed here, or from a word that stood there. */
+export type Unconfirmed = { step: Step; inverted: Step; undoText?: boolean; goesOn?: "typing" | "word" };
 
 /** Map a peer's range in the same coordinate system as the transaction. */
 export function mapSelection(selection: Range, mapping: Mapping) {
@@ -32,6 +33,8 @@ export type LiveState = {
   written: number;
   /** The window has no connection: blocks can't be changed. */
   closed: boolean;
+  /** The caret is where the last letter was typed here: the next one goes on from it. */
+  typing: boolean;
 };
 
 /** What a transaction tells the note (as its `liveKey` meta); every other change of the note is typing. */
@@ -84,6 +87,54 @@ function back(tr: Transaction, mine: Unconfirmed[]): boolean {
   return true;
 }
 
+/*
+ * Two people change one place at once: whose words come first. The server puts whole changes one after the other, so
+ * the window that comes later places its own, and every window ends with the same note.
+ *
+ * - What a person goes on typing stays behind their own last letter, sent or not: a word, a sentence and a new line
+ *   stay in one piece. The others' words at that place go behind it.
+ * - What a person begins to type goes behind what the others have there already. They may still be typing it, and it
+ *   stays in one piece too. When they began a new line there, words stay on the old one.
+ * - An ending for a word that stood there stays with that word. When the others went on with the same word, it goes
+ *   behind theirs and the window is told.
+ * - The caret goes on from the last letter, so it stays in front of what comes in at it. A selected range takes in
+ *   nothing that comes in beside it, or the next letter would take that away.
+ */
+/** Where `mapping` takes a place that others put something in: in front of it for what stays, else behind it. */
+function beside(mapping: Mapping, stays: boolean): Mappable {
+  const side = stays ? -1 : 1;
+  return { map: (pos) => mapping.map(pos, side), mapResult: (pos) => mapping.mapResult(pos, side) };
+}
+/** The person's selection on `tr`, after `mapping`. */
+function follow(state: EditorState, tr: Transaction, mapping: Mapping) {
+  const { selection } = state;
+  let to = selection.map(tr.doc, mapping);
+  if (selection instanceof TextSelection) {
+    const caret = mapping.map(selection.head, -1),
+      { anchor, head } = selection.empty ? { anchor: caret, head: caret } : mapSelection(selection, mapping);
+    if (anchor !== to.anchor || head !== to.head)
+      to = TextSelection.between(tr.doc.resolve(anchor), tr.doc.resolve(head));
+  }
+  tr.setSelection(to);
+}
+/** What each step of `tr` goes on from, and whether the next one goes on from them. */
+function typed(tr: Transaction, state: EditorState, typing: boolean) {
+  let end = typing && state.selection.empty ? state.selection.head : -1;
+  const goesOn = tr.steps.map((step, i): Unconfirmed["goesOn"] => {
+    const was = end;
+    end = end < 0 ? end : tr.mapping.maps[i].map(end, -1);
+    if (!(step instanceof ReplaceStep) || !step.slice.size) return undefined;
+    end = step.from + step.slice.size;
+    if (step.from !== step.to) return undefined;
+    if (step.from === was) return "typing";
+    const word = letter(step) && /\S$/.test(tr.docs[i].resolve(step.from).nodeBefore?.text ?? "");
+    return word ? "word" : undefined;
+  });
+  return { goesOn, typing: tr.selection.empty && tr.selection.head === end };
+}
+/** Whether a step puts a letter in, not a space or a new line. */
+const letter = (step: ReplaceStep) => /^\S/.test(step.slice.content.firstChild?.text ?? "");
+
 // A change of marks can split a single word across several text nodes.
 function wordBefore(doc: Node, pos: number) {
   const { parent, parentOffset } = doc.resolve(pos);
@@ -115,61 +166,69 @@ function again(
   for (let k = 0; k < n; k++) {
     // step k was made on the note as it was after the first k steps: from there, all that came after them in this
     // transaction takes it to where it goes on again; what one of them took back, its pair puts back
-    const { step: original, undoText } = mine[k],
+    const { step: original, undoText, goesOn } = mine[k],
       here = () => new Mapping(maps, pairs, n - k, maps.length);
-    let mapping = here();
+    let mapping = here(),
+      steps: (Step | null)[] | undefined,
+      stays = false;
     starts.push(tr.steps.length);
-    if (
-      original instanceof ReplaceStep &&
-      original.from === original.to &&
-      /^\S/.test(original.slice.content.firstChild?.text ?? "")
-    ) {
-      const typed = tr.docs[n - 1 - k],
-        before = typed.resolve(original.from).nodeBefore?.text ?? "",
-        right = mapping.map(original.from, 1);
-      // Another insertion can split a word between its already sent prefix and the letters
-      // still waiting here. Both insertions fit, but only a version can keep the intact word.
-      if (/\S$/.test(before)) {
-        const left = mapping.mapResult(original.from, -1);
+    if (original instanceof ReplaceStep && original.from === original.to) {
+      const left = mapping.mapResult(original.from, -1),
+        parted = left.pos !== mapping.map(original.from, 1),
+        { parent, parentOffset, nodeAfter } = tr.doc.resolve(left.pos);
+      stays =
+        !left.deleted &&
+        (goesOn === "typing" ||
+          (parted && original.slice.content.firstChild?.isText && parentOffset === parent.content.size) ||
+          (goesOn === "word" && !/^\S/.test(nodeAfter?.text ?? "")));
+      const was = tr.docs[n - 1 - k],
+        before = was.resolve(original.from).nodeBefore?.text ?? "",
+        at = beside(mapping, stays).map(original.from),
+        cut = !!goesOn && !stays && parted; // the word it ends is somewhere else
+      if (letter(original) && /\S$/.test(before)) {
         // Even an acknowledged prefix may never have reached disk. A snapshot diff can
         // match just its last letters, leaving the insertion point in a different word.
         if (
           source !== "steps" &&
-          (left.deleted || left.pos !== right || wordBefore(typed, original.from) !== wordBefore(tr.doc, right))
+          (left.deleted || cut || wordBefore(was, original.from) !== wordBefore(tr.doc, left.pos))
         ) {
           lost = true;
           continue;
         }
-        if (left.pos !== right) lost = true;
-      } else if (source !== "steps" && /\S$/.test(tr.doc.resolve(right).nodeBefore?.text ?? "")) {
+        lost ||= cut;
+      } else if (letter(original) && source !== "steps" && /\S$/.test(tr.doc.resolve(at).nodeBefore?.text ?? "")) {
         // The word began here and would now join the one before it. A file drops a paragraph's closing
         // spaces, so a new session may have lost the one typed here: it goes back in ahead of the word.
         // Else only a version can keep the two words apart.
         const space = reopened ? /\s+$/.exec(before)?.[0] : undefined,
-          step = space && new ReplaceStep(right, right, typed.slice(original.from - space.length, original.from));
+          step = space && new ReplaceStep(at, at, was.slice(original.from - space.length, original.from));
         if (!step || !put(tr, step)) {
           lost = true;
           continue;
         }
-        rebased.push({ step, inverted: step.invert(tr.docs[tr.steps.length - 1]) });
+        rebased.push({ step, inverted: step.invert(tr.docs[tr.steps.length - 1]), goesOn });
         spaced = true;
         mapping = here();
+        steps = [new ReplaceStep(at + space.length, at + space.length, original.slice)];
       }
     }
-    const steps = undoText && original instanceof ReplaceStep ? undoRanges(original, mapping) : [original.map(mapping)];
+    steps ??=
+      undoText && original instanceof ReplaceStep
+        ? undoRanges(original, mapping)
+        : [original.map(beside(mapping, stays))];
     for (const step of steps) {
       if (!step || !put(tr, step)) {
         lost = lost || puts(original);
         continue;
       }
       if (steps.length === 1) pairs.push(n - 1 - k, tr.steps.length - 1);
-      rebased.push({ step, inverted: step.invert(tr.docs[tr.steps.length - 1]), undoText });
+      rebased.push({ step, inverted: step.invert(tr.docs[tr.steps.length - 1]), undoText, goesOn });
     }
   }
   // Follow the caret through each step that went out and back in, even if a different
   // step needs recovery. Without the pairs, a whole pending run maps to its end.
   const mapping = new Mapping(maps, pairs);
-  tr.setSelection(state.selection.map(tr.doc, mapping));
+  follow(state, tr, mapping);
   if (lost && state.selection.empty && mapping.mapResult(state.selection.head, -1).deleted)
     tr.setMeta("liveLostCaret", true);
   if (source === "kept") resetHistory(state, tr, server, rebased);
@@ -308,6 +367,7 @@ export function resync(
     });
   if (!mine.length) {
     const tr = snapshotChange(state, theirs, options(state)) ?? state.tr;
+    if (tr.docChanged && !tr.selectionSet) follow(state, tr, tr.mapping);
     return { tr: tr.setMeta("addToHistory", false).setMeta(liveKey, joined([])), lost: null };
   }
   const out = state.tr;
@@ -413,8 +473,8 @@ export function livePlugin(codec: RichTextOptions): Plugin<LiveState> {
     collaboration: codec,
     historyPreserveItems: true,
     state: {
-      init: () => ({ epoch: 0, version: -1, unconfirmed: [], written: -1, closed: false }),
-      apply(tr, live) {
+      init: () => ({ epoch: 0, version: -1, unconfirmed: [], written: -1, closed: false, typing: false }),
+      apply(tr, live, old) {
         const meta = tr.getMeta(liveKey) as LiveMeta | undefined;
         if (meta) {
           if ("joined" in meta) return { ...live, ...meta.joined };
@@ -424,9 +484,11 @@ export function livePlugin(codec: RichTextOptions): Plugin<LiveState> {
           if ("written" in meta) return live.written === meta.written ? live : { ...live, written: meta.written };
           return live.closed === meta.closed ? live : { ...live, closed: meta.closed };
         }
-        if (!tr.docChanged) return live;
+        if (!tr.docChanged) return tr.selection.eq(old.selection) ? live : { ...live, typing: false };
+        const { goesOn, typing } = typed(tr, old, live.typing);
         return {
           ...live,
+          typing,
           unconfirmed: live.unconfirmed.concat(
             tr.steps.map((step, i) => {
               const inverted = step.invert(tr.docs[i]);
@@ -436,7 +498,7 @@ export function livePlugin(codec: RichTextOptions): Plugin<LiveState> {
                 (!step.slice.size || step.slice.content.firstChild?.isText) &&
                 inverted instanceof ReplaceStep &&
                 inverted.slice.content.firstChild?.isText;
-              return { step, inverted, undoText };
+              return { step, inverted, undoText, goesOn: goesOn[i] };
             }),
           ),
         };
