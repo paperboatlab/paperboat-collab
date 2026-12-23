@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { history, undo } from "@codemirror/commands";
-import { EditorState, type Transaction } from "@codemirror/state";
+import { ChangeSet, EditorState, type Transaction } from "@codemirror/state";
 import { EditorView, type ViewUpdate } from "@codemirror/view";
 import { type Connection, connect, fileTextHistory, followView } from "@paperboatlab/collab/client";
 import { type LiveFile, liveFile } from "@paperboatlab/collab/file";
@@ -177,6 +177,41 @@ test("two pages type into one file and both see it", async (t) => {
   editor(a).change(8, 8, "  Real x;\n");
   await until(() => b.session.text === "model A\n  Real x;\nend A;\n");
   assert.equal(host.disk.text, b.session.text);
+});
+
+test("a view follows a session of a page's own", () => {
+  let state = EditorState.create({ doc: "one\n" });
+  const view = {
+    get state() {
+      return state;
+    },
+    dispatch(spec: object) {
+      state = state.update(spec).state;
+    },
+  } as unknown as EditorView;
+  const told = new Set<() => void>();
+  const session = {
+    view: undefined as (() => EditorView | null) | undefined,
+    state: { delta: null as ChangeSet | null, editor: { doc: state.doc } },
+    watch(listener: () => void) {
+      told.add(listener);
+      return () => void told.delete(listener);
+    },
+  };
+  let resets = 0;
+  const off = followView(
+    session,
+    () => view,
+    () => resets++,
+  );
+  assert.equal(session.view?.(), view);
+  const delta = ChangeSet.of({ from: 4, insert: "two\n" }, 4);
+  session.state = { delta, editor: { doc: delta.apply(state.doc) } };
+  for (const listener of told) listener();
+  assert.equal(state.doc.toString(), "one\ntwo\n");
+  assert.equal(resets, 0);
+  off();
+  assert.deepEqual([session.view, told.size], [undefined, 0]);
 });
 
 test("what another types reaches an open view, outside its undo history", async (t) => {
