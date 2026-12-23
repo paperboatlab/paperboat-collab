@@ -108,6 +108,8 @@ export abstract class Session<T> {
   protected abstract whole(snapshot: Theirs): T;
   protected abstract giveUp(): T | null;
   protected abstract prefix(count: number): string;
+  /** Before anything from outside changes the document: a view tells now of a caret or a letter it hasn't told of yet. */
+  protected look() {}
   private readonly refusal?: LiveOptions["refusal"];
   private readonly window: string;
   private readonly ask: Ask;
@@ -157,7 +159,13 @@ export abstract class Session<T> {
   constructor(o: LiveOptions) {
     this.path = o.path;
     this.window = o.window;
-    this.ask = o.ask;
+    this.ask = async (...request) => {
+      try {
+        return await o.ask(...request);
+      } finally {
+        this.look();
+      }
+    };
     this.connected = o.connected;
     this.later = o.later ?? ((fn, ms) => void setTimeout(fn, ms));
     this.debounceMs = o.debounceMs ?? DEBOUNCE_MS;
@@ -323,12 +331,15 @@ export abstract class Session<T> {
 
   /** Nothing answers any more: blocks are closed, what was typed waits. */
   away() {
-    if (!this.ended) this.set({ closed: true });
+    if (this.ended) return;
+    this.look();
+    this.set({ closed: true });
   }
   /** The server answers again, or the page's stream opened again: make sure the document is joined and nothing was missed. */
   again() {
     if (this.ended || this.closing) return;
     if (!this.connected()) return this.away();
+    this.look();
     // a document that no longer shows is joined again only for the words that wait in it
     if (this.parked && !this.pending && !this.held && this.live.version === this.live.written)
       return this.set({ closed: false });
@@ -341,6 +352,7 @@ export abstract class Session<T> {
   event(input: Record<string, unknown>) {
     let e = input;
     if (this.ended || e.path !== this.path) return;
+    this.look();
     if (e.type === "live-head") {
       const { epoch, version } = e;
       if (typeof epoch !== "number" || typeof version !== "number") return;

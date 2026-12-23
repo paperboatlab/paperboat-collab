@@ -533,6 +533,12 @@ export class RichTextSession extends Session<Transaction> {
     this.view = undefined;
     this.state = this.state.reconfigure({ plugins: this.plugins });
   }
+  /** The browser moves the caret at once and tells the view in a later task. A change that came in between would put the
+   *  old selection back, and the next letter would take its place. So the view reads the page first, as it does at a key. */
+  protected look() {
+    const view = this.view as (EditorView & { domObserver: { forceFlush(always: boolean): void } }) | undefined;
+    if (view && !view.isDestroyed) view.domObserver.forceFlush(true);
+  }
 
   /** A change of the note: from the view that shows it, or made here. `outside`: it is not this window's typing, and
    *  whoever else shows the text hears of it. */
