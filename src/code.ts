@@ -122,10 +122,17 @@ export function code(extensions: Extension = []): Adapter<Code, CodeChange> {
     },
   };
 }
-/** Typing over a word comes in as one replacement and more letters behind it. Here it is one replacement. */
+/** Typing over a word comes in as one replacement and more letters behind it. Here it is one replacement. A new line
+ *  behind what was only taken out stays apart: a caret behind the taken out piece stays on its own line. */
 export function joined(change: ChangeSet) {
   const parts: { from: number; to: number; insert: Text }[] = [];
-  change.iterChanges((from, to, _a, _b, insert) => parts.push({ from, to, insert }));
+  change.iterChanges((from, to, _a, _b, insert) => {
+    const last = parts.at(-1);
+    if (last?.to === from && (last.insert.length || first(insert) !== "\n")) {
+      last.to = to;
+      last.insert = last.insert.append(insert);
+    } else parts.push({ from, to, insert });
+  }, true);
   return ChangeSet.of(parts, change.length);
 }
 /** What came in the place of selected words isn't selected. */

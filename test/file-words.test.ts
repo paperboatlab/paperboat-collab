@@ -2,7 +2,7 @@
 // tests of the same rule are in words.test.ts.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { history, indentMore, redo, undo } from "@codemirror/commands";
+import { history, indentMore, insertNewlineAndIndent, redo, undo } from "@codemirror/commands";
 import {
   EditorSelection,
   EditorState,
@@ -127,6 +127,9 @@ class Writer {
   }
   send() {
     this.page.send();
+  }
+  enter() {
+    return insertNewlineAndIndent({ state: this.state, dispatch: this.apply });
   }
   /** Tab. */
   indent() {
@@ -317,6 +320,115 @@ test("three new lines at one place at one moment are three whole lines, and the 
   const lines = host.text.split("\n");
   assert.deepEqual([lines[0], lines.at(-2), lines.length], ["start dan1;", "end", 6]);
   assert.deepEqual(lines.slice(1, -2).sort(), ["ada1;", "bob1;", "cyd1;"]);
+});
+
+for (const eol of ["\n", "\r\n"])
+  test(`Enter on a blank indented line: each person's words are on lines of their own (${eol === "\n" ? "LF" : "CRLF"})`, () => {
+    const { host, ada, bob } = two(`start${eol}  `, 8, eol);
+    ada.enter();
+    ada.send();
+    bob.read();
+    bob.enter();
+    bob.type("bob1;");
+    ada.type("ada1;"); // before Bob's line has come in
+    ada.send();
+    bob.send();
+    ada.read();
+    const text = ["start", "", "bob1;", "  ada1;", "end", ""].join(eol);
+    assert.deepEqual([host.text, ada.text, bob.text], [text, text, text]);
+  });
+
+for (const first of ["ada", "bob"])
+  test(`Enter at the end of an indent doesn't take along what another types there (${first} is first)`, () => {
+    for (const rest of ["", "foo"]) {
+      const { host, ada, bob } = two(`start\n  ${rest}`, 8);
+      ada.enter();
+      bob.type("bob1;");
+      for (const w of first === "ada" ? [ada, bob] : [bob, ada]) w.send();
+      ada.read();
+      ada.type("ada1;");
+      ada.send();
+      bob.read();
+      // on a blank line Enter takes the indent along; before a word CodeMirror leaves it
+      assert.equal(host.text, `start\n${rest ? "  " : ""}bob1;\n  ada1;${rest}\nend\n`);
+      assert.deepEqual([ada.text, bob.text], [host.text, host.text]);
+    }
+  });
+
+test("Enter before the spaces inside a line leaves them out, and others' words stay on their side", () => {
+  const { host, ada, bob } = two("one  two", 3);
+  ada.enter();
+  bob.type("s");
+  bob.select(bob.state.doc.line(1).to - 3);
+  bob.type("2 ");
+  ada.send();
+  bob.send();
+  ada.read();
+  assert.equal(host.text, "ones\n2 two\nend\n");
+  assert.equal(ada.text, host.text);
+  // and one undo brings the spaces back
+  assert.ok(ada.undo());
+  ada.send();
+  assert.equal(host.text, "ones  2 two\nend\n");
+});
+
+test("three people press Enter and type on indented lines at random: each line is one person's", () => {
+  for (let seed = 1; seed <= 100; seed++) {
+    const rnd = random(seed),
+      eol = seed % 2 ? "\n" : "\r\n",
+      indent = seed % 3 ? "  " : "    ",
+      rest = seed % 5 ? "" : "foo",
+      caret = `start\n${indent}`.length,
+      host = new Host(`start${eol}${indent}${rest}${eol}end${eol}`),
+      // Dan stays on the line that was there, and is last to send
+      people = ["ada", "bob", "cyd", "dan"].map((name) => ({
+        name,
+        writer: new Writer(host, caret),
+        words: [] as string[],
+        keys: "",
+        reads: 0.05 + rnd() * 0.4,
+        sends: 0.05 + rnd() * 0.4,
+        entered: name === "dan",
+      }));
+    for (let turn = 0; turn < 300; turn++)
+      for (const p of people) {
+        if (!p.keys && turn < 250) {
+          const word = `${p.name}${p.words.length + 1};`,
+            before = rnd();
+          p.words.push(word);
+          // "\n" is the Enter key
+          const enter = p.name !== "dan" && (!p.entered || before < 0.25);
+          p.keys = (enter ? (before < 0.05 ? "\n\n" : "\n") : "") + word;
+        }
+        if (p.keys && rnd() < 0.4) {
+          if (p.keys[0] === "\n") {
+            p.writer.enter();
+            p.entered = true;
+          } else p.writer.type(p.keys[0]);
+          p.keys = p.keys.slice(1);
+        }
+        if (rnd() < p.reads) p.writer.read();
+        if (rnd() < p.sends && (p.name !== "dan" || people.every((q) => q.entered))) p.writer.send();
+      }
+    for (const p of people) {
+      for (const key of p.keys) key === "\n" ? p.writer.enter() : p.writer.type(key);
+      p.writer.send();
+    }
+    for (const p of people) {
+      p.writer.read();
+      assert.equal(p.writer.text, host.text, `seed ${seed}: ${p.name}'s file is another one`);
+    }
+    const whose = (line: string) => new Set(line.match(/ada|bob|cyd|dan/g)).size;
+    for (const line of host.text.split(eol))
+      assert.ok(whose(line) < 2, `seed ${seed}: two people on one line: ${line}`);
+    for (const p of people)
+      assert.deepEqual(
+        p.words.filter((word) => host.text.split(word).length !== 2),
+        [],
+        `seed ${seed}: words lost, cut or twice`,
+      );
+    assert.equal(host.text.replaceAll(eol, "").match(/[\r\n]/), null, `seed ${seed}: another line end`);
+  }
 });
 
 test("undo takes back only one's own letters where others' words came in, and redo puts them back in the same place", () => {
@@ -694,11 +806,11 @@ test("three people type over words and beside them at random: no word is cut, an
   }
 });
 
-test("three people type over words, indent, undo and redo at random: no selection comes back inside out", () => {
+test("three people type over words, press Enter, indent, undo and redo at random: no selection comes back inside out", () => {
   for (let seed = 1; seed <= 100; seed++) {
     const rnd = random(seed),
       any = (n: number) => Math.floor(rnd() * n),
-      host = new Host("one two three four\nfive six seven eight\n"),
+      host = new Host("one two three four\r\n  \n    five six  seven eight\n"),
       people = [0, 1, 2].map(() => ({
         writer: new Writer(host, 0),
         reads: 0.05 + rnd() * 0.4,
@@ -713,6 +825,7 @@ test("three people type over words, indent, undo and redo at random: no selectio
         else if (roll < 0.45) writer.indent();
         else if (roll < 0.55) writer.undo();
         else if (roll < 0.6) writer.redo();
+        else if (roll < 0.65) writer.enter();
         const { from, to } = writer.state.selection.main;
         assert.ok(from <= to, `seed ${seed}: a selection from ${from} to ${to}`);
         if (rnd() < reads) writer.read();
