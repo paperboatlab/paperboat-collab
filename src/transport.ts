@@ -142,6 +142,11 @@ export abstract class Session<T> {
   private queued = false;
   private running: Promise<void> | undefined;
   private settling: Promise<void> | undefined;
+  /** Asked to join again while a join was on its way. */
+  private asked = false;
+  /** Where the last join said the document is, until the page is there. */
+  private said: { epoch: number; version: number; saved: boolean } | undefined;
+  private catching = false;
   private restarting: Promise<boolean> | undefined;
   private refusals = 0;
   private closing: Promise<void> | undefined;
@@ -341,9 +346,9 @@ export abstract class Session<T> {
     if (!this.connected()) return this.away();
     this.look();
     // a document that no longer shows is joined again only for the words that wait in it
-    if (this.parked && !this.pending && !this.held && this.live.version === this.live.written)
+    if (!this.settling && this.parked && !this.pending && !this.held && this.live.version === this.live.written)
       return this.set({ closed: false });
-    void this.settle();
+    void this.rejoin();
     this.set({ closed: false });
     void this.keepAgain();
   }
@@ -520,16 +525,47 @@ export abstract class Session<T> {
 
   // ── joining, and what was missed meanwhile ──
 
+  /** The server may not have this window in the document any more: its stream is a new one, or a request said so. A
+   *  join on its way may have been answered before that, so it is followed by another. */
+  private rejoin(): Promise<void> {
+    if (this.settling) this.asked = true;
+    return this.settle();
+  }
+
   private settle(): Promise<void> {
     if (this.ended) return Promise.resolve();
-    if (!this.settling)
+    if (!this.settling) {
+      this.asked = false;
       this.settling = this.join().finally(() => {
         this.settling = undefined;
         if (!this.here) this.early = [];
         this.replay();
+        // Not part of the promise above: a leave that waits for that one goes first, and this join waits for it.
+        if (this.asked) void this.settle();
         this.after();
       });
+    }
     return this.settling;
+  }
+
+  /** The page can get to where a join said later than its answer, or not by it: a document being begun again from an
+   *  older answer, or words no version could be made of yet. What is still missing is asked for, and a write the
+   *  answer told of is taken once the page is at its version: its own notice counts as heard. */
+  private arrived() {
+    const said = this.said;
+    if (!said || this.ended || !this.here) return;
+    const { epoch, version, written } = this.live;
+    if (epoch < said.epoch || (epoch === said.epoch && version < said.version)) {
+      if (this.catching || this.keeping.length || !this.connected()) return;
+      this.catching = true;
+      this.later(() => {
+        this.catching = false;
+        void this.settle();
+      }, this.busyMs);
+      return;
+    }
+    this.said = undefined;
+    if (said.saved && epoch === said.epoch && said.version > written) this.set({ written: said.version });
   }
   private async join() {
     // shown again while it was leaving: one after the other, so that the leave doesn't come after the join
@@ -570,8 +606,9 @@ export abstract class Session<T> {
       (b.epoch < live.epoch || (b.epoch === live.epoch && b.version < live.version))
     )
       return;
+    this.said = { epoch: b.epoch, version: b.version, saved: b.saved === true };
     // Invalidate outstanding Saves before awaiting any catch-up steps.
-    const generation = ++this.writeGeneration;
+    this.writeGeneration++;
     this.held = !b.saved && typeof b.why === "string" ? b.why : undefined;
     const previous = this.session,
       reopened = !first && b.session !== previous;
@@ -603,15 +640,6 @@ export abstract class Session<T> {
         if (!(await this.given(s, b.receipt))) return;
       } else if (r.status === 409 && s.busy) this.later(() => void this.settle(), this.busyMs);
       else if (r.status !== 200) this.refused(r);
-    }
-    if (
-      generation === this.writeGeneration &&
-      this.live.epoch === b.epoch &&
-      this.live.version === b.version &&
-      b.saved &&
-      b.version > this.live.written
-    ) {
-      this.set({ written: b.version });
     }
   }
 
@@ -773,6 +801,8 @@ export abstract class Session<T> {
   private async keep(version: number | undefined, text: string): Promise<boolean> {
     try {
       const r = await this.ask("keep", { window: this.window, path: this.path, session: this.session, version, text });
+      // the server doesn't have this window in the document: it joins again, and the words are asked for once more
+      if (r.status === 409 && !r.body?.busy) void this.rejoin();
       return r.status === 200 && r.body?.kept === true;
     } catch {
       return false;
@@ -821,6 +851,8 @@ export abstract class Session<T> {
     );
   }
   protected after() {
+    // not while the document is being joined or begun again: it isn't yet at what its numbers say
+    if (!this.settling && !this.restarting) this.arrived();
     if (this.early.length) return;
     this.kick();
     // a document that no longer shows, with nothing left to send: the window leaves it
