@@ -11,7 +11,7 @@ import {
   Transaction,
 } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import type { CodeChange } from "./code.js";
+import { type CodeChange, follow } from "./code.js";
 import { DocumentSession } from "./document.js";
 import { type Break, type FileText, fileText, formatted, mapBreak } from "./text.js";
 import type { Ask, LiveOptions, Session } from "./transport.js";
@@ -113,8 +113,8 @@ export type FollowedSession = {
   /** The view the others' changes go in, while it is followed. */
   view?: () => EditorView | null;
   watch(listener: () => void): () => void;
-  /** `delta`: the change that made this state. */
-  readonly state: { delta?: ChangeSet | null; editor: { doc: Text } };
+  /** `delta`: the change that made this state. `typed`: where the last letter typed here ended. */
+  readonly state: { delta?: ChangeSet | null; editor: { doc: Text }; typed?: number };
 };
 
 /** Puts what others change into the view's editor; `reset` when the view has to be made again. */
@@ -128,6 +128,7 @@ export function followView(session: FollowedSession, view: () => EditorView | nu
     try {
       v.dispatch({
         changes: delta,
+        selection: follow(v.state.selection, delta, session.state),
         filter: false,
         annotations: [Transaction.remote.of(true), Transaction.addToHistory.of(false)],
       });

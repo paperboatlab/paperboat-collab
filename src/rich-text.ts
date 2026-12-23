@@ -93,8 +93,9 @@ function back(tr: Transaction, mine: Unconfirmed[]): boolean {
 }
 
 /*
- * Two people change one place at once: whose words come first. The server puts whole changes one after the other, so
- * the window that comes later places its own, and every window ends with the same note.
+ * Two people change one place at once: whose words come first. A file has the same rule (`goesOn` in code.ts): change
+ * both together. The server puts whole changes one after the other, so the window that comes later places its own, and
+ * every window ends with the same note.
  *
  * - What a person goes on typing stays behind their own last letter, sent or not: a word, a sentence and a new line
  *   stay in one piece. The others' words at that place go behind it.
