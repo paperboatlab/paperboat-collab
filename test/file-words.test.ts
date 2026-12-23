@@ -3,7 +3,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { history, redo, undo } from "@codemirror/commands";
-import { EditorState, type Transaction, type TransactionSpec } from "@codemirror/state";
+import {
+  EditorSelection,
+  EditorState,
+  type SelectionRange,
+  Transaction,
+  type TransactionSpec,
+} from "@codemirror/state";
 import { EditorView, type ViewUpdate } from "@codemirror/view";
 import { FileTextSession, fileTextHistory, followView } from "@paperboatlab/collab/client";
 import { fileText } from "@paperboatlab/collab/text";
@@ -55,6 +61,7 @@ class Page extends FileTextSession {
 class Writer {
   readonly page: Page;
   state: EditorState;
+  last?: Transaction;
   constructor(host: Host, caret: number) {
     this.page = new Page(host);
     this.state = EditorState.create({
@@ -77,6 +84,7 @@ class Writer {
     );
   }
   private readonly apply = (tr: Transaction) => {
+    this.last = tr;
     this.state = tr.state;
     for (const listener of tr.state.facet(EditorView.updateListener))
       listener({ transactions: [tr] } as unknown as ViewUpdate);
@@ -86,7 +94,10 @@ class Writer {
     return this.page.text;
   }
   select(anchor: number, head = anchor) {
-    this.apply(this.state.update({ selection: { anchor, head } }));
+    this.move(EditorSelection.range(anchor, head));
+  }
+  move(selection: SelectionRange) {
+    this.apply(this.state.update({ selection: EditorSelection.create([selection]) }));
   }
   type(letters: string) {
     for (const letter of letters)
@@ -399,6 +410,43 @@ function random(seed: number) {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
+
+test("the others' changes come with a selection only where CodeMirror would put it wrong", () => {
+  const { host, ada, bob } = two("one alp two", 7);
+  /** Bob types one letter, and Ada's view takes it. */
+  const theirs = (at: number, letter: string) => {
+    bob.select(at);
+    bob.type(letter);
+    bob.send();
+    ada.read();
+    const { last } = ada;
+    assert.ok(last);
+    assert.deepEqual([last.annotation(Transaction.remote), last.scrollIntoView], [true, false]);
+    return last.selection?.main.toJSON();
+  };
+  const elsewhere = () => {
+    for (const at of [0, bob.state.doc.line(1).to, bob.state.doc.length]) assert.equal(theirs(at, "x"), undefined);
+  };
+  const caret = () => ada.state.selection.main.head;
+  elsewhere(); // the caret is behind "alp"
+  ada.select(caret() - 2);
+  elsewhere(); // in the word
+  ada.move(EditorSelection.cursor(caret(), 1, undefined, 40));
+  elsewhere(); // and there on the way down, with the column it came from
+  ada.select(caret(), caret() + 2);
+  elsewhere(); // two letters selected
+  ada.select(caret());
+  ada.type("s");
+  ada.send();
+  bob.read();
+  elsewhere(); // behind a letter of one's own
+  assert.equal(theirs(caret(), "b"), undefined);
+  // behind a word that stood there, and that Bob goes on with
+  const end = ada.state.doc.line(1).to;
+  ada.select(end);
+  assert.deepEqual(theirs(end, "s"), { anchor: end + 1, head: end + 1 });
+  assert.equal(host.text, ada.text);
+});
 
 test("three people type at one place at random: everyone's lines stay in one piece, and undo takes back only one's own", () => {
   for (let seed = 1; seed <= 60; seed++) {

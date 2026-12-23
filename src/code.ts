@@ -138,23 +138,26 @@ export function mapSelection(selection: Range, operation: CodeChange) {
     return change.mapPos(gone ? pos + bias : pos, bias);
   });
 }
-/** The person's own selection after a peer's change that made `state`. */
+/** The person's own selection after a peer's change that made `state`; nothing where CodeMirror finds it by itself. A
+ *  change with a selection counts there as a move of the person's own, and closes an open completion list. */
 export function follow(
-  { ranges, mainIndex }: EditorSelection,
+  selection: EditorSelection,
   delta: ChangeSet,
   { editor, typed }: { editor: { doc: Text }; typed?: number },
 ) {
   const change = joined(delta);
-  return EditorSelection.create(
-    ranges.map((range) => {
+  const own = EditorSelection.create(
+    selection.ranges.map((range) => {
       if (!range.empty) {
         const { anchor, head } = mapSelection(range, change);
         return EditorSelection.range(anchor, head, range.goalColumn);
       }
       const at = change.mapPos(range.head, -1),
-        cut = at !== typed && /\S\S/.test(editor.doc.sliceString(at - 1, at + 1));
-      return cut ? EditorSelection.cursor(change.mapPos(range.head, 1)) : range.map(change);
+        behind = change.mapPos(range.head, 1),
+        cut = at !== behind && at !== typed && /\S\S/.test(editor.doc.sliceString(at - 1, at + 1));
+      return cut ? EditorSelection.cursor(behind) : range.map(change);
     }),
-    mainIndex,
+    selection.mainIndex,
   );
+  return own.eq(selection.map(delta)) ? undefined : own;
 }
