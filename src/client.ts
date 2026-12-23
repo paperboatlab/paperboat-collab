@@ -10,8 +10,16 @@ import type { Ask, LiveOptions, Session } from "./transport.js";
 import { SessionSocket } from "./websocket.js";
 
 export class FileTextSession extends DocumentSession<FileText, CodeChange> {
+  /** The view the others' changes go in (`followView`). */
+  view?: () => EditorView | null;
   constructor(options: LiveOptions) {
     super(options, fileText);
+  }
+  /** The browser moves the caret for a touch at once, and the view reads it later. A change that came in between would put
+   *  the old selection back, and the next letter would take its place. So the view reads it first, as it does at a key. */
+  protected look() {
+    const view = this.view?.() as (EditorView & { observer: { forceFlush(): void } }) | null | undefined;
+    view?.observer.forceFlush();
   }
   /** The changes typed here that the host hasn't taken yet. */
   get pendingChanges() {
@@ -94,7 +102,8 @@ export function fileTextHistory(session: FileTextSession): Extension {
 
 /** Puts what others change into the view's editor; `reset` when the view has to be made again. */
 export function followView(session: FileTextSession, view: () => EditorView | null, reset: () => void) {
-  return session.watch(() => {
+  session.view = view;
+  const off = session.watch(() => {
     const v = view(),
       delta = session.state.delta;
     if (!v || !delta || delta.length !== v.state.doc.length || !delta.apply(v.state.doc).eq(session.state.editor.doc))
@@ -110,6 +119,10 @@ export function followView(session: FileTextSession, view: () => EditorView | nu
       reset();
     }
   });
+  return () => {
+    off();
+    if (session.view === view) session.view = undefined;
+  };
 }
 
 export type ConnectOptions<S> = {

@@ -129,13 +129,23 @@ async function until(done: () => boolean) {
   }
   assert.fail("nothing came of it");
 }
-/** What `followView` takes for a view. */
-function shown(view: ReturnType<typeof editor>) {
+/** What `followView` takes for a view. `touched`: where a touch has put the caret, while the editor hasn't heard of it.
+ *  An update of the editor puts its own caret back on the screen. */
+function shown(view: ReturnType<typeof editor>, screen: { touched?: number } = {}) {
+  const dispatch = (spec: object) => {
+    screen.touched = undefined;
+    view.dispatch(view.state.update(spec));
+  };
   return {
     get state() {
       return view.state;
     },
-    dispatch: (spec: object) => view.dispatch(view.state.update(spec)),
+    dispatch,
+    observer: {
+      forceFlush() {
+        if (screen.touched !== undefined) dispatch({ selection: { anchor: screen.touched } });
+      },
+    },
   } as unknown as EditorView;
 }
 /** An editor as a view has it, without one: its own history, and its transactions told to the listeners. */
@@ -186,6 +196,35 @@ test("what another types reaches an open view, outside its undo history", async 
   await until(() => view.state.doc.toString() === "model A\n  Real x;\nend A;\n");
   assert.equal(undo({ state: view.state, dispatch: view.dispatch }), false);
   assert.equal(resets, 0);
+});
+
+test("a caret that a touch has just moved stays there when another's words come in", async (t) => {
+  const host = browser(t, "model A\nend A;\n"),
+    a = await host.page(),
+    b = await host.page(),
+    view = editor(b),
+    screen: { touched?: number } = {},
+    onScreen = shown(view, screen);
+  const off = followView(
+    b.session,
+    () => onScreen,
+    () => assert.fail("the view was made again"),
+  );
+  // "A" is selected, and a touch takes the caret behind "end A"
+  onScreen.dispatch({ selection: { anchor: 6, head: 7 } });
+  screen.touched = 13;
+  editor(a).change(0, 0, "// theirs\n");
+  await until(() => view.state.doc.lines === 4);
+  onScreen.dispatch(view.state.replaceSelection(" /* mine */"));
+  const text = "// theirs\nmodel A\nend A /* mine */;\n";
+  assert.equal(view.state.doc.toString(), text);
+  await until(() => host.disk.text === text);
+  // a view that no longer follows the session is left alone
+  off();
+  screen.touched = 0;
+  editor(a).change(0, 0, "// more\n");
+  await until(() => b.session.text === `// more\n${text}`);
+  assert.equal(screen.touched, 0);
 });
 
 test("an app's own event is its to take", async (t) => {
