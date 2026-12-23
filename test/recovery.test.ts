@@ -442,3 +442,40 @@ test("head announcements detect missing saves and missed edits only in the curre
   assert.equal(client.status().head, "saved");
   assert.equal(routes.filter((r) => r === "join").length, 2);
 });
+
+// julix#365: the host let the document go while the page was away, and the file was replaced meanwhile. A note's words
+// find their place in the new text (rich-text); a script's and a diagram's have none there
+const replaced = {
+  code: "blue",
+  canvas: graph.replace("red", "blue"),
+  composed: JSON.stringify({ source: "blue", canvas: graph }),
+};
+for (const [name, text] of Object.entries(replaced)) {
+  test(`${name} shows what was typed while away until it is a version, when a new session has another text`, async () => {
+    const editor = editors[name as keyof typeof replaced] as (options: LiveOptions) => Editor;
+    const { client, host, versions, type, tick } = fixture<Editor>(editor);
+    await tick();
+    client.away();
+    type("owner35;");
+    const draft = client.text;
+    let answer!: () => void;
+    host.delay = new Promise<void>((done) => (answer = done));
+    host.session = "two";
+    host.disk = text;
+    client.again();
+    await tick();
+    assert.equal(client.text, draft, "shown while the version is on its way");
+    answer();
+    await tick();
+    assert.equal(client.text, draft, "shown while no version can be made");
+    assert.equal(client.status().head, "not saved");
+    assert.deepEqual(versions, []);
+    host.fail = false;
+    for (let i = 0; i < 3; i++) await tick();
+    assert.equal(client.text, text);
+    assert.equal(client.status().head, "saved");
+    assert.equal(client.pending, false);
+    assert.ok(versions.length);
+    for (const version of versions) assert.equal(version, draft);
+  });
+}
