@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { type Node, Schema } from "prosemirror-model";
 import { EditorState, TextSelection, type Transaction } from "prosemirror-state";
-import type { Step } from "prosemirror-transform";
+import type { ReplaceStep, Step } from "prosemirror-transform";
 import { liveKey, livePlugin, ownHistory, receive, undo } from "@paperboatlab/collab/rich-text";
 
 const schema = new Schema({ nodes: { doc: { content: "paragraph+" }, paragraph: { content: "text*" }, text: {} } });
@@ -242,6 +242,100 @@ for (const back of [false, true])
     assert.equal(text(server.doc), "one bob2; ada1; bob1;\nend");
   });
 
+for (const [where, from, to] of [
+  ["with the caret behind it", 8, 8],
+  ["with the caret in it", 6, 6],
+  ["with the caret in front of it", 5, 5],
+  ["with the same word selected", 5, 8],
+  ["with the same word selected, backwards", 8, 5],
+  ["with a part of it selected", 6, 7],
+] as const)
+  for (const longer of [false, true])
+    test(`what a person types over ${longer ? "a longer piece" : "a word"} stays in one piece, ${where}`, () => {
+      for (const slow of [false, true]) {
+        const { server, ada, bob } = two("one two three");
+        ada.select(from, to);
+        if (longer) bob.select(3, 11);
+        else bob.select(5, 8);
+        for (const letter of "Quick") {
+          bob.type(letter);
+          bob.send();
+          if (!slow) ada.read(); // else all of it comes in at once
+        }
+        ada.read();
+        ada.type("ada1");
+        ada.send();
+        const line = text(server.doc).split("\n")[0];
+        assert.ok(line.includes("Quick"), line);
+        assert.ok(line.includes("ada1"), line);
+        assert.equal(line.length, (longer ? 5 : 10) + 9, line);
+        assert.equal(ada.lost, 0);
+      }
+    });
+
+test("a caret put behind a word that another person is still typing goes behind the whole word", () => {
+  const { server, ada, bob } = two("start ");
+  bob.type("bo");
+  bob.send();
+  ada.read();
+  ada.select(9);
+  bob.type("b1; bob2;");
+  bob.send();
+  ada.read();
+  ada.type("ada1;");
+  ada.send();
+  assert.match(text(server.doc), /bob1;.*bob2;/);
+  assert.match(text(server.doc), /ada1;/);
+});
+
+test("letters that go on with a word another person has just replaced don't cut the new one", () => {
+  const { server, ada, bob } = two("start ");
+  ada.type("ad");
+  ada.send();
+  bob.read();
+  bob.select(7, 9);
+  bob.type("b");
+  bob.send();
+  ada.type("a1;"); // before Bob's word has come in
+  ada.read();
+  bob.type("ob1;");
+  bob.send();
+  ada.send();
+  assert.equal(text(server.doc), "start bob1;a1;\nend");
+});
+
+test("a caret goes behind the word that another person types over one's own", () => {
+  const { server, ada, bob } = two("start ");
+  ada.type("ad");
+  ada.send();
+  bob.read();
+  bob.select(7, 9);
+  for (const letter of "bob1;") {
+    bob.type(letter);
+    bob.send();
+    ada.read();
+  }
+  ada.type("a1;");
+  ada.send();
+  assert.equal(text(server.doc), "start bob1;a1;\nend");
+});
+
+for (const [what, from, to] of [
+  ["beside", 8, 8],
+  ["over", 5, 8],
+] as const)
+  test(`words typed over a selection leave what another person has just typed ${what} it`, () => {
+    const { server, ada, bob } = two("one two");
+    ada.select(5, 8);
+    bob.select(from, to);
+    bob.type("Bob");
+    bob.send();
+    ada.type("ada"); // before Bob's word has come in
+    ada.send();
+    assert.equal(text(server.doc), what === "over" ? "one Bobada\nend" : "one adaBob\nend");
+    assert.equal(ada.lost, 0);
+  });
+
 function random(seed: number) {
   let a = seed;
   return () => {
@@ -300,5 +394,117 @@ test("three people type at one place at random: everyone's lines stay in one pie
     ada.writer.send();
     assert.doesNotMatch(text(server.doc).replace("start", ""), /a/, `seed ${seed}: undo left some of it`);
     assert.deepEqual(whole(others.flatMap((p) => p.words)), [], `seed ${seed}: undo took another's`);
+  }
+});
+
+test("three people type over words and beside them at random: no word is cut, and no letter goes unseen", () => {
+  for (let seed = 1; seed <= 100; seed++) {
+    const rnd = random(seed),
+      any = (n: number) => Math.floor(rnd() * n),
+      // each letter is another one, so that the test can tell where it went
+      letters: { word: number; at: number }[] = [],
+      sign = (i: number) => String.fromCharCode(0xe000 + i),
+      signs = (s: string) => [...s].filter((c) => c >= sign(0));
+    let words = 0;
+    const word = (length: number) => {
+      const from = letters.length;
+      for (let at = 0; at < length; at++) letters.push({ word: words, at });
+      words++;
+      return Array.from({ length }, (_, at) => sign(from + at)).join("");
+    };
+    const line = () => Array.from({ length: 4 }, () => word(3)).join(" "),
+      server = new Server(note(line(), line())),
+      // what somebody typed over, or what had no place any more in a window that was told
+      known = new Set<string>(),
+      people = [0, 1, 2].map(() => ({
+        writer: new Writer(server, 1),
+        keys: "",
+        selected: new Set<string>(),
+        one: new Set<string | undefined>(), // the first letters typed over a word selected alone
+        reads: 0.05 + rnd() * 0.4,
+        sends: 0.05 + rnd() * 0.4,
+      }));
+    const whole = (doc: Node) => {
+      const last = new Map<number, { at: number; pos: number }>();
+      [...text(doc)].forEach((c, pos) => {
+        const { word, at } = letters[c.charCodeAt(0) - 0xe000] ?? { word: -1, at: 0 },
+          before = last.get(word);
+        if (word < 0) return;
+        assert.ok(!before || (before.pos === pos - 1 && before.at < at), `seed ${seed}: word ${word} is cut`);
+        last.set(word, { at, pos });
+      });
+    };
+    const read = ({ writer }: (typeof people)[number]) => {
+      const pending = writer.live.unconfirmed.flatMap((u) => signs(JSON.stringify(u.step))),
+        { lost } = writer;
+      writer.read();
+      const left = text(writer.state.doc);
+      whole(writer.state.doc);
+      if (writer.lost > lost) for (const c of pending) if (!left.includes(c)) known.add(c);
+    };
+    const send = (p: (typeof people)[number]) => {
+      read(p);
+      let { doc } = server;
+      for (const { step } of p.writer.live.unconfirmed) {
+        const { from, to, slice } = step as ReplaceStep,
+          over = signs(doc.textBetween(from, to));
+        for (const c of over) known.add(c);
+        // others can put words between a few selected ones, but not into one
+        if (p.one.has(slice.content.firstChild?.text))
+          assert.ok(
+            over.every((c) => p.selected.has(c)),
+            `seed ${seed}: a selection took in what others put beside it or in its place`,
+          );
+        doc = step.apply(doc).doc ?? doc;
+      }
+      p.writer.send();
+    };
+    for (let turn = 0; turn < 200; turn++)
+      for (const p of people) {
+        const { state } = p.writer;
+        if (!p.keys && turn < 160 && rnd() < 0.3) {
+          // a word or a few of them, or the caret beside one
+          const line = any(2),
+            start = line ? state.doc.child(0).nodeSize + 1 : 1,
+            all = [...state.doc.child(line).textContent.matchAll(/\S+/g)];
+          if (!all.length) continue;
+          const i = any(all.length),
+            last = all[Math.min(all.length - 1, i + (rnd() < 0.7 ? 0 : any(3)))],
+            from = start + all[i].index,
+            to = start + last.index + last[0].length,
+            how = rnd();
+          if (how < 0.25) p.writer.select(from);
+          else if (how < 0.5) p.writer.select(to);
+          else {
+            if (how < 0.75) p.writer.select(from, to);
+            else p.writer.select(to, from);
+            const over = signs(state.doc.textBetween(from, to));
+            for (const c of over) p.selected.add(c);
+            // two words can stand side by side with no space
+            if (new Set(over.map((c) => letters[c.charCodeAt(0) - 0xe000].word)).size === 1)
+              p.one.add(sign(letters.length));
+          }
+          p.keys = word(2 + any(4)) + (rnd() < 0.5 ? ` ${word(3)}` : "");
+        } else if (p.keys && rnd() < 0.5) {
+          const { from, to } = state.selection;
+          for (const c of signs(state.doc.textBetween(from, to))) known.add(c);
+          p.writer.type(p.keys[0]);
+          p.keys = p.keys.slice(1);
+        }
+        if (rnd() < p.reads) read(p);
+        if (rnd() < p.sends) send(p);
+      }
+    for (const p of people) {
+      p.writer.type(p.keys);
+      send(p);
+    }
+    whole(server.doc);
+    for (const p of people) {
+      read(p);
+      assert.ok(p.writer.state.doc.eq(server.doc), `seed ${seed}: a window has another note`);
+    }
+    const left = text(server.doc),
+      unseen = letters.filter((_, i) => !left.includes(sign(i)) && !known.has(sign(i)));
+    assert.deepEqual(unseen, [], `seed ${seed}: letters are gone that nobody took away`);
   }
 });

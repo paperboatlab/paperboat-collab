@@ -16,9 +16,14 @@ export * from "./history.js";
  *  last letter typed here, or from a word that stood there. */
 export type Unconfirmed = { step: Step; inverted: Step; undoText?: boolean; goesOn?: "typing" | "word" };
 
-/** Map a peer's range in the same coordinate system as the transaction. */
+/** Map a peer's range in the same coordinate system as the transaction. What came in the place of selected words isn't
+ *  selected. */
 export function mapSelection(selection: Range, mapping: Mapping) {
-  return mapRange(selection, (pos, bias) => mapping.map(pos, bias));
+  return mapRange(selection, (pos, bias) => {
+    const to = mapping.mapResult(pos, bias),
+      gone = selection.anchor !== selection.head && (bias > 0 ? to.deletedAfter : to.deletedBefore);
+    return gone ? mapping.map(pos + bias, bias) : to.pos;
+  });
 }
 
 /** The local state of the shared document. */
@@ -39,9 +44,9 @@ export type LiveState = {
 
 /** What a transaction tells the note (as its `liveKey` meta); every other change of the note is typing. */
 export type LiveMeta =
-  | { joined: { epoch: number; version: number; unconfirmed: Unconfirmed[]; written: number } }
+  | { joined: { epoch: number; version: number; unconfirmed: Unconfirmed[]; written: number; typing?: boolean } }
   | { ack: number; version: number }
-  | { remote: { version: number; rebased?: Unconfirmed[] } }
+  | { remote: { version: number; rebased?: Unconfirmed[]; typing?: boolean } }
   | { written: number }
   | { closed: boolean };
 
@@ -97,25 +102,40 @@ function back(tr: Transaction, mine: Unconfirmed[]): boolean {
  *   stays in one piece too. When they began a new line there, words stay on the old one.
  * - An ending for a word that stood there stays with that word. When the others went on with the same word, it goes
  *   behind theirs and the window is told.
- * - The caret goes on from the last letter, so it stays in front of what comes in at it. A selected range takes in
- *   nothing that comes in beside it, or the next letter would take that away.
+ * - The caret goes on from the last letter, so it stays in front of what comes in at it, but not in the middle of a
+ *   word that the others go on with. A selected range takes in nothing that comes in beside it or in its place, or the
+ *   next letter would take that away.
  */
 /** Where `mapping` takes a place that others put something in: in front of it for what stays, else behind it. */
 function beside(mapping: Mapping, stays: boolean): Mappable {
   const side = stays ? -1 : 1;
   return { map: (pos) => mapping.map(pos, side), mapResult: (pos) => mapping.mapResult(pos, side) };
 }
-/** The person's selection on `tr`, after `mapping`. */
-function follow(state: EditorState, tr: Transaction, mapping: Mapping) {
-  const { selection } = state;
+/** A step made here, after `mapping`. */
+function late(step: Step, mapping: Mapping, stays: boolean): Step | null {
+  if (!(step instanceof ReplaceStep)) return step.map(mapping);
+  if (step.from === step.to) return step.map(beside(mapping, stays));
+  const { anchor: from, head: to } = mapSelection({ anchor: step.from, head: step.to }, mapping),
+    { structure } = step as { structure?: boolean };
+  if (!step.map(mapping) || (from === to && !step.slice.size)) return null;
+  return new ReplaceStep(from, to, step.slice, structure);
+}
+/** Puts the person's selection on `tr`, after `mapping`. Returns whether the next letter still goes on from the last. */
+function follow(state: EditorState, tr: Transaction, mapping: Mapping): boolean {
+  const { selection } = state,
+    last = mapping.mapResult(selection.head, -1),
+    typing = !!liveKey.getState(state)?.typing && !last.deleted;
   let to = selection.map(tr.doc, mapping);
   if (selection instanceof TextSelection) {
-    const caret = mapping.map(selection.head, -1),
+    const { nodeBefore, nodeAfter } = tr.doc.resolve(last.pos),
+      cut = /\S$/.test(nodeBefore?.text ?? "") && /^\S/.test(nodeAfter?.text ?? ""),
+      caret = cut && !typing ? mapping.map(selection.head, 1) : last.pos,
       { anchor, head } = selection.empty ? { anchor: caret, head: caret } : mapSelection(selection, mapping);
     if (anchor !== to.anchor || head !== to.head)
       to = TextSelection.between(tr.doc.resolve(anchor), tr.doc.resolve(head));
   }
   tr.setSelection(to);
+  return typing;
 }
 /** What each step of `tr` goes on from, and whether the next one goes on from them. */
 function typed(tr: Transaction, state: EditorState, typing: boolean) {
@@ -166,9 +186,10 @@ function again(
   for (let k = 0; k < n; k++) {
     // step k was made on the note as it was after the first k steps: from there, all that came after them in this
     // transaction takes it to where it goes on again; what one of them took back, its pair puts back
-    const { step: original, undoText, goesOn } = mine[k],
+    const { step: original, undoText } = mine[k],
       here = () => new Mapping(maps, pairs, n - k, maps.length);
     let mapping = here(),
+      { goesOn } = mine[k],
       steps: (Step | null)[] | undefined,
       stays = false;
     starts.push(tr.steps.length);
@@ -185,6 +206,7 @@ function again(
         before = was.resolve(original.from).nodeBefore?.text ?? "",
         at = beside(mapping, stays).map(original.from),
         cut = !!goesOn && !stays && parted; // the word it ends is somewhere else
+      if (left.deleted) goesOn = undefined;
       if (letter(original) && /\S$/.test(before)) {
         // Even an acknowledged prefix may never have reached disk. A snapshot diff can
         // match just its last letters, leaving the insertion point in a different word.
@@ -213,9 +235,7 @@ function again(
       }
     }
     steps ??=
-      undoText && original instanceof ReplaceStep
-        ? undoRanges(original, mapping)
-        : [original.map(beside(mapping, stays))];
+      undoText && original instanceof ReplaceStep ? undoRanges(original, mapping) : [late(original, mapping, stays)];
     for (const step of steps) {
       if (!step || !put(tr, step)) {
         lost = lost || puts(original);
@@ -228,12 +248,12 @@ function again(
   // Follow the caret through each step that went out and back in, even if a different
   // step needs recovery. Without the pairs, a whole pending run maps to its end.
   const mapping = new Mapping(maps, pairs);
-  follow(state, tr, mapping);
+  const typing = follow(state, tr, mapping);
   if (lost && state.selection.empty && mapping.mapResult(state.selection.head, -1).deleted)
     tr.setMeta("liveLostCaret", true);
   if (source === "kept") resetHistory(state, tr, server, rebased);
   else settle(state, tr, mine, pairs, starts, spaced);
-  return { rebased, lost: lost ? options(state).serialize(state.doc) : null };
+  return { rebased, typing, lost: lost ? options(state).serialize(state.doc) : null };
 }
 
 /**
@@ -335,9 +355,9 @@ export function receive(state: EditorState, steps: Step[]): { tr: Transaction; l
   const tr = state.tr;
   if (!back(tr, live.unconfirmed)) return null;
   for (const s of steps) if (!put(tr, s)) return null;
-  const { rebased, lost } = again(state, tr, live.unconfirmed, "steps");
+  const { rebased, typing, lost } = again(state, tr, live.unconfirmed, "steps");
   tr.setMeta("addToHistory", false).setMeta(liveKey, {
-    remote: { version: live.version + steps.length, rebased },
+    remote: { version: live.version + steps.length, rebased, typing },
   } satisfies LiveMeta);
   return { tr, lost };
 }
@@ -357,18 +377,19 @@ export function resync(
   const live = liveKey.getState(state);
   if (!live) throw new Error("live editing: the note has no live state");
   const mine = live.unconfirmed.slice(kept),
-    joined = (unconfirmed: Unconfirmed[]): LiveMeta => ({
+    joined = (unconfirmed: Unconfirmed[], typing = live.typing): LiveMeta => ({
       joined: {
         epoch: theirs.epoch,
         version: theirs.version,
         unconfirmed,
+        typing,
         written: snapshotWritten(live, theirs, reopened),
       },
     });
   if (!mine.length) {
     const tr = snapshotChange(state, theirs, options(state)) ?? state.tr;
-    if (tr.docChanged && !tr.selectionSet) follow(state, tr, tr.mapping);
-    return { tr: tr.setMeta("addToHistory", false).setMeta(liveKey, joined([])), lost: null };
+    const typing = tr.docChanged && !tr.selectionSet ? follow(state, tr, tr.mapping) : live.typing;
+    return { tr: tr.setMeta("addToHistory", false).setMeta(liveKey, joined([], typing)), lost: null };
   }
   const out = state.tr;
   if (!back(out, mine)) return { tr: whole(state, theirs, reopened), lost: options(state).serialize(state.doc) };
@@ -402,8 +423,8 @@ export function resync(
   if (!came && kept === undefined)
     return { tr: state.tr.setMeta("addToHistory", false).setMeta(liveKey, joined(mine)), lost: null };
   for (const s of came?.steps ?? []) out.step(s);
-  const { rebased, lost } = again(state, out, mine, kept === undefined ? "snapshot" : "kept", reopened);
-  out.setMeta("addToHistory", false).setMeta(liveKey, joined(rebased));
+  const { rebased, typing, lost } = again(state, out, mine, kept === undefined ? "snapshot" : "kept", reopened);
+  out.setMeta("addToHistory", false).setMeta(liveKey, joined(rebased, typing));
   return { tr: out, lost };
 }
 
@@ -479,8 +500,10 @@ export function livePlugin(codec: RichTextOptions): Plugin<LiveState> {
         if (meta) {
           if ("joined" in meta) return { ...live, ...meta.joined };
           if ("ack" in meta) return { ...live, version: meta.version, unconfirmed: live.unconfirmed.slice(meta.ack) };
-          if ("remote" in meta)
-            return { ...live, version: meta.remote.version, unconfirmed: meta.remote.rebased ?? live.unconfirmed };
+          if ("remote" in meta) {
+            const { version, rebased = live.unconfirmed, typing = live.typing } = meta.remote;
+            return { ...live, version, unconfirmed: rebased, typing };
+          }
           if ("written" in meta) return live.written === meta.written ? live : { ...live, written: meta.written };
           return live.closed === meta.closed ? live : { ...live, closed: meta.closed };
         }
