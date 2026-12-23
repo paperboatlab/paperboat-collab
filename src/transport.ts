@@ -97,7 +97,11 @@ export const STEPS = 1000;
 const REFUSALS = 8;
 
 export abstract class Session<T> {
-  readonly path: string;
+  private name: string;
+  /** The document's name, as the server is asked for it and speaks of it. */
+  get path() {
+    return this.name;
+  }
   protected abstract get live(): Progress;
   abstract get text(): string;
   protected abstract put(tr: T): void;
@@ -162,7 +166,7 @@ export abstract class Session<T> {
   private last: LiveStatus | undefined;
 
   constructor(o: LiveOptions) {
-    this.path = o.path;
+    this.name = o.path;
     this.window = o.window;
     this.ask = async (...request) => {
       try {
@@ -297,6 +301,12 @@ export abstract class Session<T> {
     if (sent && sent.version === live.version && sent.epoch === live.epoch && sent.first === live.unconfirmed[0])
       return { batch: sent.batch, count: sent.count };
     return undefined;
+  }
+
+  /** The document was renamed or moved: asked for, and heard of, under `path` from here on. The session stays, with
+   *  what was typed here and its history; the server's side has it under that name too (OrderedSession.moved). */
+  moved(path: string) {
+    this.name = path;
   }
 
   subscribe(f: (status: LiveStatus) => void) {

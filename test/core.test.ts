@@ -71,6 +71,16 @@ test("atomic batches, stale log recovery and receipts survive the last viewer le
   assert.deepEqual(reopened.receipt(alice), { session: "v1", epoch: 1, version: 0, count: 2, batch: "one" });
 });
 
+test("a renamed document keeps its session and steps, asked for under its new name only", () => {
+  const order = new OrderedSession<string>({ ...target, session: first.session, allowed: () => true });
+  order.submit(alice, first, () => true);
+  order.moved("draft");
+  assert.equal(order.submit(bob, { ...first, version: 2 }, () => assert.fail()).kind, "forbidden");
+  const behind = order.submit({ ...bob, document: "draft" }, first, () => assert.fail());
+  assert.equal(behind.kind, "behind");
+  assert.deepEqual(order.position, { session: first.session, epoch: 1, version: 2 });
+});
+
 test("presence hides inaccessible paths before grouping windows", () => {
   const peer = { actor: "a", name: "A", online: false, lostAt: 10, documents: ["file", "hidden", "private"] };
   const viewer = { actor: "b", document: "file" };
