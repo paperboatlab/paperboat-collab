@@ -597,6 +597,18 @@ export abstract class Session<T> {
     }
     if (!snapshot(b)) return this.refused(j);
     this.joined = this.here = true;
+    // Words typed here that a new session's text has no place for are a version first, as when a session reads its
+    // file again (rebegin): the window shows them till then.
+    let kept: string | undefined;
+    if (!first && b.session !== this.session && this.displaced(b)) {
+      kept = this.text;
+      if (!(await this.keep(undefined, kept))) {
+        if (!this.keeping.length) this.hold(kept);
+        this.later(() => void this.settle(), this.keepMs);
+        return;
+      }
+      if (this.ended) return;
+    }
     const live = this.live;
     // An in-flight batch can be acknowledged after this join was read.
     // Only a new session or epoch can start again at a lower version.
@@ -615,7 +627,7 @@ export abstract class Session<T> {
     this.session = b.session;
     this.writeSequence = b.sequence ?? 0;
     if (first || reopened) {
-      this.snapshot(b, previous, b.receipt, reopened);
+      this.snapshot(b, previous, b.receipt, reopened, kept);
     } else if (b.epoch !== live.epoch) {
       if (!(await this.restart(b))) return;
     } else if (b.version > live.version) {
@@ -711,9 +723,18 @@ export abstract class Session<T> {
     return true;
   }
 
+  /** Whether words typed here would go with `theirs`, a new session's text. The request in question may have made it. */
+  private displaced(theirs: Theirs): boolean {
+    const sent = this.sending,
+      first = this.live.unconfirmed[0];
+    if (!first || (sent?.first === first && this.prefix(sent.count) === theirs.text)) return false;
+    return this.resync(theirs, undefined, true).lost !== null;
+  }
+
   /** After a restart or a truncated log, only a receipt can identify a batch in a changed document.
-   *  Keep an uncertain prefix in Versions and rebase just the later typing on the server's document. */
-  private snapshot(theirs: Theirs, previous?: string, receipt?: Receipt, reopened = false) {
+   *  Keep an uncertain prefix in Versions and rebase just the later typing on the server's document.
+   *  `kept`: words already a version. */
+  private snapshot(theirs: Theirs, previous?: string, receipt?: Receipt, reopened = false, kept?: string) {
     const sent = this.sending,
       live = this.live;
     this.sending = undefined;
@@ -726,7 +747,7 @@ export abstract class Session<T> {
         const got = this.resync(theirs, undefined, reopened);
         if (reopened && (live.version > live.written || acknowledged) && this.prefix(0) !== theirs.text)
           got.lost = this.text;
-        this.rebased(version, got);
+        this.rebased(version, got, kept);
       };
     if (!sent || live.unconfirmed[0] !== sent.first) return replay();
 
@@ -743,7 +764,7 @@ export abstract class Session<T> {
         if (this.prefix(0) === theirs.text) return replay();
         const got = this.resync(theirs, sent.count, reopened);
         const draft = reopened && live.version > live.written ? this.text : prefix;
-        return this.rebased(undefined, { tr: got.tr, lost: got.lost ?? draft });
+        return this.rebased(undefined, { tr: got.tr, lost: got.lost ?? draft }, kept);
       }
     }
     this.set({ ack: sent.count, version: live.version });
@@ -809,10 +830,11 @@ export abstract class Session<T> {
     }
   }
   /** Register the recovery before the transaction can announce Saved or let a parked window leave. */
-  private rebased(version: number | undefined, got: Rebased<T>) {
-    if (got.lost !== null) this.keeping.push({ version, text: got.lost });
+  private rebased(version: number | undefined, got: Rebased<T>, kept?: string) {
+    const lost = got.lost === kept ? null : got.lost;
+    if (lost !== null) this.keeping.push({ version, text: lost });
     this.put(got.tr);
-    if (got.lost !== null) void this.keepAgain();
+    if (lost !== null) void this.keepAgain();
   }
   private hold(text: string) {
     this.keeping.push({ text });
