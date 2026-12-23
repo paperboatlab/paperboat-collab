@@ -261,6 +261,18 @@ test("code selections retain direction and files retain their last line", () => 
   for (const input of ["a", "a\n", "\ufeffa\r\nb", "a\rb\r"]) assert.equal(source.write(source.read(input)), input);
 });
 
+test("a selected word that a peer types over isn't selected any more, and neither is the new one", () => {
+  const word = ChangeSet.of({ from: 2, to: 5, insert: "x" }, 8).compose(ChangeSet.of({ from: 3, insert: "yz" }, 6));
+  for (const [anchor, head] of [
+    [2, 5],
+    [5, 2],
+    [3, 4],
+  ])
+    assert.deepEqual(mapSelection({ anchor, head }, word), { anchor: 5, head: 5 });
+  assert.deepEqual(mapSelection({ anchor: 0, head: 4 }, word), { anchor: 0, head: 2 });
+  assert.deepEqual(mapSelection({ anchor: 4, head: 7 }, word), { anchor: 5, head: 7 });
+});
+
 for (const after of [false, true])
   test(`two windows converge when a wire is restored ${after ? "after" : "before"} a peer removes its property`, async () => {
     const host = new Host(),
