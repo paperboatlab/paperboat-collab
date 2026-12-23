@@ -150,14 +150,22 @@ test("a space no server took comes back with the word typed after it, and what w
 });
 
 // The server hasn't the steps to send (its log is shorter than what was missed), so the whole note comes.
-test("a word that would now join a peer's is kept as a version whole, not cut after its first letter", async () => {
-  const w = await fixture("gamma");
-  w.type(" a; ", "gamma");
-  await w.tick();
-  w.client.away();
-  w.type("bee;", "a; ");
-  w.server.doc = schema.node("doc", null, schema.node("paragraph", null, schema.text("gamma a; peer")));
-  w.server.version += 1;
-  await w.rejoin();
-  assert.deepEqual([w.client.text, w.server.file, w.versions], ["gamma a; peer", "gamma a; peer", ["gamma a; bee;"]]);
-});
+for (const moved of [true, false])
+  test(
+    moved
+      ? "a word that would now join a peer's is kept as a version whole, not cut after its first letter"
+      : "a word typed on from one's own space stays behind it, whatever a peer put there",
+    async () => {
+      const w = await fixture("gamma");
+      w.type(" a; ", "gamma");
+      await w.tick();
+      w.client.away();
+      if (moved) w.type("", "gamma"); // the caret was somewhere else in between
+      w.type("bee;", "a; ");
+      w.server.doc = schema.node("doc", null, schema.node("paragraph", null, schema.text("gamma a; peer")));
+      w.server.version += 1;
+      await w.rejoin();
+      const note = moved ? "gamma a; peer" : "gamma a; bee;peer";
+      assert.deepEqual([w.client.text, w.server.file, w.versions], [note, note, moved ? ["gamma a; bee;"] : []]);
+    },
+  );
