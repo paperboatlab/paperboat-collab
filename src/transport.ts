@@ -125,6 +125,8 @@ export abstract class Session<T> {
   private readonly keepMs: number;
   private joined = false;
   private session?: string;
+  /** The session the host has now, by its last join: a version is asked of that one, also before the page takes its text. */
+  private hosts?: string;
   // Only the last request in flight could have reached disk without an answer. It stays here until one says what became
   // of its steps.
   private sending?: { first: object; batch: string; count: number; epoch: number; version: number };
@@ -143,6 +145,8 @@ export abstract class Session<T> {
   /** Words that have no place in the document any more and couldn't be kept as a version yet: nothing is sent until they are. */
   private keeping: { version?: number; text: string }[] = [];
   private keepingNow = false;
+  /** Such words are on their way to being a version, and still shown (join). */
+  private displacing = false;
   private queued = false;
   private running: Promise<void> | undefined;
   private settling: Promise<void> | undefined;
@@ -324,7 +328,7 @@ export abstract class Session<T> {
     const head: Head =
       live.closed && live.unconfirmed.length
         ? "not sent"
-        : this.held || this.keeping.length
+        : this.held || this.keeping.length || this.displacing
           ? "not saved"
           : !this.joined ||
               this.settling ||
@@ -607,12 +611,17 @@ export abstract class Session<T> {
     }
     if (!snapshot(b)) return this.refused(j);
     this.joined = this.here = true;
+    this.hosts = b.session;
     // Words typed here that a new session's text has no place for are a version first, as when a session reads its
     // file again (rebegin): the window shows them till then.
     let kept: string | undefined;
     if (!first && b.session !== this.session && this.displaced(b)) {
       kept = this.text;
-      if (!(await this.keep(undefined, kept))) {
+      this.displacing = true;
+      this.after();
+      const done = await this.keep(undefined, kept);
+      this.displacing = false;
+      if (!done) {
         if (!this.keeping.length) this.hold(kept);
         this.later(() => void this.settle(), this.keepMs);
         return;
@@ -831,7 +840,7 @@ export abstract class Session<T> {
   /** Kept as a version of their own, before the change that took their place. */
   private async keep(version: number | undefined, text: string): Promise<boolean> {
     try {
-      const r = await this.ask("keep", { window: this.window, path: this.path, session: this.session, version, text });
+      const r = await this.ask("keep", { window: this.window, path: this.path, session: this.hosts, version, text });
       // the server doesn't have this window in the document: it joins again, and the words are asked for once more
       if (r.status === 409 && !r.body?.busy) void this.rejoin();
       return r.status === 200 && r.body?.kept === true;
