@@ -1,7 +1,15 @@
 // A page's side of one shared text file: its session with the host, the edits its view makes and their history, and
 // the stream and socket that carry them.
 import { invertedEffects, isolateHistory } from "@codemirror/commands";
-import { type ChangeDesc, EditorState, type Extension, StateEffect, Transaction } from "@codemirror/state";
+import {
+  type ChangeDesc,
+  type ChangeSet,
+  EditorState,
+  type Extension,
+  StateEffect,
+  type Text,
+  Transaction,
+} from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import type { CodeChange } from "./code.js";
 import { DocumentSession } from "./document.js";
@@ -100,8 +108,17 @@ export function fileTextHistory(session: FileTextSession): Extension {
   ];
 }
 
+/** What `followView` needs of a session: a `FileTextSession`, or one of a page's own. */
+export type FollowedSession = {
+  /** The view the others' changes go in, while it is followed. */
+  view?: () => EditorView | null;
+  watch(listener: () => void): () => void;
+  /** `delta`: the change that made this state. */
+  readonly state: { delta?: ChangeSet | null; editor: { doc: Text } };
+};
+
 /** Puts what others change into the view's editor; `reset` when the view has to be made again. */
-export function followView(session: FileTextSession, view: () => EditorView | null, reset: () => void) {
+export function followView(session: FollowedSession, view: () => EditorView | null, reset: () => void) {
   session.view = view;
   const off = session.watch(() => {
     const v = view(),
