@@ -479,3 +479,43 @@ for (const [name, text] of Object.entries(replaced)) {
     for (const version of versions) assert.equal(version, draft);
   });
 }
+
+for (const [name, editor] of Object.entries(editors)) {
+  test(`${name} goes on under a document's new name: it asks for that one and hears that one`, async () => {
+    const asked: unknown[] = [],
+      jobs: (() => void)[] = [];
+    let version = 0;
+    const page = (editor as (options: LiveOptions) => Editor)({
+      path: "old",
+      window: "window",
+      text: "red",
+      connected: () => true,
+      later: (f) => jobs.push(f),
+      async ask(route, body) {
+        asked.push(`${route} ${body.path}`);
+        if (route === "join")
+          return { status: 200, body: { session: "one", epoch: 1, version, text: page.client.text, saved: true } };
+        version += (body.steps as unknown[]).length;
+        return { status: 200, body: { version } };
+      },
+    });
+    const tick = async () => {
+      await turn();
+      for (const job of jobs.splice(0)) job();
+      await turn();
+    };
+    page.client.start();
+    await tick();
+    page.client.moved("new");
+    assert.equal(page.client.path, "new");
+    page.type("owner35;");
+    await tick();
+    assert.equal(page.client.pending, false);
+    assert.deepEqual(asked, ["join old", "steps new"]);
+    // the file's write, said of the old name, is not this document's any more; of the new one it is
+    page.client.event({ type: "live-saved", path: "old", epoch: 1, version });
+    assert.equal(page.client.status().head, "saving");
+    page.client.event({ type: "live-saved", path: "new", epoch: 1, version });
+    assert.equal(page.client.status().head, "saved");
+  });
+}

@@ -93,6 +93,12 @@ export class OrderedSession<T> {
     this.cursor = 0;
     this.log.length = 0;
   }
+  /** The document was renamed or moved: the same session, with its steps and versions, is asked for under `document`
+   *  from here on. A batch sent before is still known by the steps in the log. */
+  moved(document: string) {
+    if (!document) throw new RangeError("Invalid session");
+    this.destination.document = document;
+  }
   permits(scope: Scope) {
     return (
       scope.workspace === this.destination.workspace &&
