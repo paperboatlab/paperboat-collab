@@ -45,6 +45,14 @@ export type FileFormat<S, O> = {
   tidy?(state: S): O | undefined;
 };
 
+/** Why a file can't hold `text` as it is, to go on with after "can't be saved in this file:"; nothing when it can. */
+export function unfit(text: string) {
+  // NUL, or half a surrogate pair
+  if (text.includes("\0") || Buffer.from(text).toString() !== text)
+    return "it has a character that a text file can't hold";
+  if (Buffer.byteLength(text) > LIMIT) return `it would be larger than ${LIMIT >> 20} MB`;
+}
+
 type Fields = Record<string, unknown>;
 const reply = (status: number, body: Fields = {}): Answer => ({ status, body });
 
@@ -232,7 +240,7 @@ export function liveFile<S = FileText, O = CodeChange>(o: LiveFileOptions & { fo
       return reply(200, head());
     }
     if (route !== "steps" || !Array.isArray(b.steps) || b.steps.length > STEPS) return reply(400);
-    let result: ReturnType<typeof order.submit>;
+    let result: ReturnType<typeof order.submit>, why: string | undefined;
     try {
       result = order.submit(scope, b as Batch<unknown>, (steps) => {
         const ops = steps.map((v) => adapter.decode(v));
@@ -240,14 +248,13 @@ export function liveFile<S = FileText, O = CodeChange>(o: LiveFileOptions & { fo
           ? adapter.applyBatch(state, ops, "peer")
           : ops.reduce((s, op) => adapter.apply(s, op, "peer"), state);
         const text = format.serialize(next);
-        // a text the file couldn't hold as it is: too large, binary, or half a surrogate pair
-        if (text.includes("\0") || Buffer.byteLength(text) > LIMIT || Buffer.from(text).toString() !== text)
-          throw new RangeError();
+        why = unfit(text);
+        if (why) throw new RangeError(why);
         state = next;
         return true;
       });
     } catch {
-      return reply(422);
+      return reply(422, { why });
     }
     switch (result.kind) {
       case "accepted":
