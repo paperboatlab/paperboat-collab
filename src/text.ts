@@ -1,7 +1,8 @@
 // A text file as one shared document: CodeMirror changes, keeping the file's byte order mark and each line's own end.
 // Pages and hosts read the same adapter.
-import { type ChangeDesc, type ChangeSet, MapMode, Transaction } from "@codemirror/state";
+import { type ChangeDesc, ChangeSet, MapMode, type Text, Transaction } from "@codemirror/state";
 import { code, type Code, type CodeChange, joined, type Step } from "./code.js";
+import { common } from "./diff.js";
 import type { Adapter } from "./document.js";
 
 /** `endings`: the end of each line but the last, as the file has it. `delta`: the change that made this state. After a
@@ -20,6 +21,27 @@ const formats = new WeakMap<ChangeSet, Break[]>();
 export function formatted(delta: ChangeSet, breaks: Break[]) {
   if (breaks.length) formats.set(delta, breaks);
   return delta;
+}
+
+/** `change` in whole characters. An input method, or a comparison of two texts, can put one emoji for another by its
+ *  second half alone. When somebody else takes that emoji out meanwhile, half a character stays, which no file holds. */
+export function whole(change: ChangeSet, doc: Text) {
+  const cut = (at: number) => /^[\ud800-\udbff][\udc00-\udfff]$/.test(doc.sliceString(Math.max(0, at - 1), at + 1));
+  let halves = false;
+  change.iterChangedRanges((from, to) => {
+    halves ||= cut(from) || cut(to);
+  });
+  if (!halves) return change;
+  const parts: { from: number; to: number; insert: string }[] = [];
+  change.iterChanges((from, to, _a, _b, insert) => {
+    const a = cut(from) ? from - 1 : from,
+      b = cut(to) ? to + 1 : to,
+      was = doc.sliceString(a, b),
+      now = doc.sliceString(a, from) + insert + doc.sliceString(to, b),
+      { head, tail } = common(was, now);
+    parts.push({ from: a + head, to: b - tail, insert: now.slice(head, now.length - tail) });
+  });
+  return formatted(ChangeSet.of(parts, change.length), formats.get(change) ?? []);
 }
 
 /** Where a line end is after a change, or nothing when the change removed it. */

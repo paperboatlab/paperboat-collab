@@ -113,6 +113,49 @@ test("a change from outside joins the live text, and what was not yet sent stays
   assert.deepEqual(hub.kept, []);
 });
 
+test("an emoji that a program changes while somebody takes it out leaves no half of itself", async () => {
+  // the first two have the same first half, the others the same second half
+  for (const [was, now] of ["😀😁", "😀🨀"].map((pair) => [...pair])) {
+    const hub = shared(`${model}// ${was} ok\n`),
+      a = hub.client("a"),
+      b = hub.client("b");
+    await hub.drain();
+    const from = a.text.indexOf(was);
+    a.edit(ChangeSet.of({ from, to: from + 2 }, a.text.length));
+    hub.disk.text = `${model}// ${now} ok\n`;
+    hub.host.refresh();
+    await hub.drain();
+    insert(a, "Real phi", "(start = 0.1)");
+    await hub.drain();
+    assert.equal(hub.disk.text, `${model.replace("Real phi", "Real phi(start = 0.1)")}// ${now} ok\n`);
+    for (const page of [a, b]) {
+      assert.equal(page.text, hub.disk.text);
+      assert.equal(page.status().head, "saved");
+    }
+  }
+});
+
+test("a byte order mark inside a file goes when it comes first", async () => {
+  const hub = shared(`within Models;\n\ufeff\ufeff${model}`),
+    a = hub.client("a"),
+    b = hub.client("b");
+  await hub.drain();
+  a.edit(ChangeSet.of({ from: 0, to: a.text.indexOf("\ufeff") }, a.text.length));
+  insert(b, "Real phi", "(start = 0.1)");
+  await hub.drain();
+  assert.equal(hub.disk.text, model.replace("Real phi", "Real phi(start = 0.1)"));
+  const late = hub.client("late");
+  await hub.drain();
+  insert(late, "Real w", "(start = 0)");
+  await hub.drain();
+  assert.match(hub.disk.text, /Real w\(start = 0\);/);
+  for (const page of [a, b, late]) {
+    assert.equal(page.text, hub.disk.text);
+    assert.equal(page.status().head, "saved");
+  }
+  assert.deepEqual(hub.kept, []);
+});
+
 test("a file changed between reading and writing is never written over", async () => {
   const hub = shared(),
     a = hub.client("a");
