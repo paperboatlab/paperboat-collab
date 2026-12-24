@@ -4,13 +4,14 @@ import { invertedEffects, isolateHistory } from "@codemirror/commands";
 import {
   type ChangeDesc,
   type ChangeSet,
+  EditorSelection,
   EditorState,
   type Extension,
   StateEffect,
   type Text,
   Transaction,
 } from "@codemirror/state";
-import { EditorView } from "@codemirror/view";
+import { EditorView, type ViewUpdate } from "@codemirror/view";
 import { type CodeChange, follow } from "./code.js";
 import { DocumentSession } from "./document.js";
 import { type Break, type FileText, fileText, formatted, mapBreak } from "./text.js";
@@ -65,6 +66,22 @@ const restore = StateEffect.define<{ inverse: ChangeDesc; breaks: Break[] }>({
   },
 });
 
+// CodeMirror's history keeps the selection of each step, and moves it over what others change. Where all that was
+// selected has been replaced, its two ends cross, and the next letter is refused. An undo or redo that brings one back
+// leaves a caret, behind what came in.
+function uncross({ view }: ViewUpdate) {
+  const { ranges, mainIndex } = view.state.selection;
+  if (!ranges.some((r) => r.from > r.to)) return;
+  view.dispatch({
+    selection: EditorSelection.create(
+      ranges.map((r) => (r.from > r.to ? EditorSelection.cursor(r.from) : r)),
+      mainIndex,
+    ),
+    annotations: Transaction.addToHistory.of(false),
+  });
+}
+const uncrossed = EditorView.updateListener.of(uncross);
+
 /** For the view's editor, beside its `history()`: sends what this person types, and keeps the line ends an undo has to
  *  bring back. Changes marked remote are the others' and are neither sent nor undone. */
 export function fileTextHistory(session: FileTextSession): Extension {
@@ -105,6 +122,7 @@ export function fileTextHistory(session: FileTextSession): Extension {
         session.edit(formatted(tr.changes, breaks));
       }
     }),
+    uncrossed,
   ];
 }
 
@@ -129,6 +147,10 @@ export function followView(session: FollowedSession, view: () => EditorView | nu
       v.dispatch({
         changes: delta,
         selection: follow(v.state.selection, delta, session.state),
+        // an editor that sends its changes itself has no `fileTextHistory`, and its history crosses the same way
+        effects: v.state.facet(EditorView.updateListener).includes(uncross)
+          ? []
+          : StateEffect.appendConfig.of(uncrossed),
         filter: false,
         annotations: [Transaction.remote.of(true), Transaction.addToHistory.of(false)],
       });

@@ -123,7 +123,7 @@ export function code(extensions: Extension = []): Adapter<Code, CodeChange> {
   };
 }
 /** Typing over a word comes in as one replacement and more letters behind it. Here it is one replacement. */
-function joined(change: ChangeSet) {
+export function joined(change: ChangeSet) {
   const parts: { from: number; to: number; insert: Text }[] = [];
   change.iterChanges((from, to, _a, _b, insert) => parts.push({ from, to, insert }));
   return ChangeSet.of(parts, change.length);

@@ -2,7 +2,7 @@
 // tests of the same rule are in words.test.ts.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { history, redo, undo } from "@codemirror/commands";
+import { history, indentMore, redo, undo } from "@codemirror/commands";
 import {
   EditorSelection,
   EditorState,
@@ -57,37 +57,56 @@ class Page extends FileTextSession {
     this.set({ ack: steps.length, version: this.host.log.length });
   }
 }
-/** A page and its editor, with its own caret and undo. */
+const sends = (page: Page) =>
+  EditorView.updateListener.of((u) => {
+    for (const tr of u.transactions) if (tr.docChanged && !tr.annotation(Transaction.remote)) page.edit(tr.changes);
+  });
+/** A page and its editor, with its own caret and undo. `own`: the editor sends its changes itself, not with
+ *  `fileTextHistory`. */
 class Writer {
   readonly page: Page;
   state: EditorState;
   last?: Transaction;
-  constructor(host: Host, caret: number) {
+  private readonly view: EditorView;
+  /** No view follows the page any more: the others' changes wait for `take`. */
+  readonly hide: () => void;
+  constructor(host: Host, caret: number, own = false) {
     this.page = new Page(host);
     this.state = EditorState.create({
       doc: this.page.state.editor.doc,
       selection: { anchor: caret },
-      extensions: [history(), fileTextHistory(this.page)],
+      extensions: [history(), own ? sends(this.page) : fileTextHistory(this.page)],
     });
     const writer = this;
-    const view = {
+    this.view = {
       get state() {
         return writer.state;
       },
       dispatch: (spec: TransactionSpec) => this.apply(this.state.update(spec)),
       observer: { forceFlush() {} },
-    };
-    followView(
+    } as unknown as EditorView;
+    this.hide = followView(
       this.page,
-      () => view as unknown as EditorView,
+      () => this.view,
       () => assert.fail("the view was made again"),
+    );
+  }
+  /** The others' last change goes into the editor's state alone, as in a page that keeps a text while no view shows it. */
+  take() {
+    const { delta } = this.page.state;
+    assert.ok(delta);
+    this.apply(
+      this.state.update({
+        changes: delta,
+        annotations: [Transaction.remote.of(true), Transaction.addToHistory.of(false)],
+      }),
     );
   }
   private readonly apply = (tr: Transaction) => {
     this.last = tr;
     this.state = tr.state;
     for (const listener of tr.state.facet(EditorView.updateListener))
-      listener({ transactions: [tr] } as unknown as ViewUpdate);
+      listener({ transactions: [tr], view: this.view } as unknown as ViewUpdate);
   };
   get text() {
     assert.equal(this.state.doc.toString(), this.page.state.editor.doc.toString());
@@ -108,6 +127,10 @@ class Writer {
   }
   send() {
     this.page.send();
+  }
+  /** Tab. */
+  indent() {
+    return indentMore({ state: this.state, dispatch: this.apply });
   }
   undo() {
     return undo({ state: this.state, dispatch: this.apply });
@@ -320,6 +343,64 @@ test("undo takes back only one's own letters where others' words came in, and re
   ada.type("ada2;"); // the caret is back behind Ada's word, too
   ada.send();
   assert.equal(host.text, "start ada1; ada2;bob1; bob2;\nend\n");
+});
+
+for (const own of [false, true])
+  for (const [what, backwards] of [
+    ["an undo", false],
+    ["an undo", true],
+    ["a redo", false],
+    ["an undo and a redo", false],
+  ] as const)
+    test(`${what} brings back a caret where all that was selected has been replaced${backwards ? ", backwards" : ""}${own ? ", in an editor that sends its changes itself" : ""}`, () => {
+      const host = new Host("one two three\nend\n"),
+        ada = new Writer(host, 0, own),
+        bob = new Writer(host, 0),
+        redone = what === "a redo";
+      if (backwards) ada.select(7, 4);
+      else ada.select(4, 7);
+      ada.indent();
+      if (redone) ada.undo();
+      ada.send();
+      bob.read();
+      // from "ne" up to "thr", with all of Ada's "two" in it
+      if (redone) bob.select(1, 11);
+      else bob.select(3, 13);
+      bob.type("BOB");
+      bob.send();
+      ada.read();
+      assert.ok(redone ? ada.redo() : ada.undo());
+      if (what === "an undo and a redo") assert.ok(ada.redo());
+      const line = what === "an undo" ? "oBOBee" : "  oBOBee";
+      assert.equal(ada.text, `${line}\nend\n`);
+      // behind what came in
+      const caret = line.indexOf("ee"),
+        { from, to } = ada.state.selection.main;
+      assert.deepEqual([from, to], [caret, caret]);
+      ada.type("x");
+      ada.send();
+      assert.equal(host.text, `${line.replace("BOB", "BOBx")}\nend\n`);
+    });
+
+test("a history kept while no view showed the text brings back a caret, too", () => {
+  const host = new Host("one two three\nend\n"),
+    ada = new Writer(host, 0),
+    bob = new Writer(host, 0);
+  ada.select(4, 7);
+  ada.indent();
+  ada.send();
+  ada.hide();
+  bob.read();
+  bob.select(3, 13);
+  bob.type("BOB");
+  bob.send();
+  ada.read();
+  ada.take();
+  // a new view of it, and nothing of the others' has come in since
+  assert.ok(ada.undo());
+  ada.type("x");
+  ada.send();
+  assert.equal(host.text, "oBOBxee\nend\n");
 });
 
 for (const [where, from, to] of [
@@ -610,5 +691,37 @@ test("three people type over words and beside them at random: no word is cut, an
     const left = host.text,
       unseen = letters.filter((_, i) => !left.includes(sign(i)) && !known.has(sign(i)));
     assert.deepEqual(unseen, [], `seed ${seed}: letters are gone that nobody took away`);
+  }
+});
+
+test("three people type over words, indent, undo and redo at random: no selection comes back inside out", () => {
+  for (let seed = 1; seed <= 100; seed++) {
+    const rnd = random(seed),
+      any = (n: number) => Math.floor(rnd() * n),
+      host = new Host("one two three four\nfive six seven eight\n"),
+      people = [0, 1, 2].map(() => ({
+        writer: new Writer(host, 0),
+        reads: 0.05 + rnd() * 0.4,
+        sends: 0.05 + rnd() * 0.4,
+      }));
+    for (let turn = 0; turn < 200; turn++)
+      for (const { writer, reads, sends } of people) {
+        const roll = rnd(),
+          { doc } = writer.state;
+        if (roll < 0.1) writer.select(any(doc.length + 1), any(doc.length + 1));
+        else if (roll < 0.4) writer.type("abc "[any(4)]);
+        else if (roll < 0.45) writer.indent();
+        else if (roll < 0.55) writer.undo();
+        else if (roll < 0.6) writer.redo();
+        const { from, to } = writer.state.selection.main;
+        assert.ok(from <= to, `seed ${seed}: a selection from ${from} to ${to}`);
+        if (rnd() < reads) writer.read();
+        if (rnd() < sends) writer.send();
+      }
+    for (const { writer } of people) writer.send();
+    for (const { writer } of people) {
+      writer.read();
+      assert.equal(writer.text, host.text, `seed ${seed}: a page has another file`);
+    }
   }
 });

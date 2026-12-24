@@ -1,10 +1,12 @@
 // A text file as one shared document: CodeMirror changes, keeping the file's byte order mark and each line's own end.
 // Pages and hosts read the same adapter.
 import { type ChangeDesc, type ChangeSet, MapMode, Transaction } from "@codemirror/state";
-import { code, type Code, type CodeChange } from "./code.js";
+import { code, type Code, type CodeChange, joined } from "./code.js";
 import type { Adapter } from "./document.js";
 
-/** `endings`: the end of each line but the last, as the file has it. `delta`: the change that made this state. */
+/** `endings`: the end of each line but the last, as the file has it. `delta`: the change that made this state. After a
+ *  batch, what was typed over a word is one replacement in it: what an editor keeps of a selection stays out of the
+ *  word. */
 export type FileText = Code & { endings: string[]; delta?: ChangeSet };
 /** A line end a change brings: its position in the text after the change, and which it is. */
 export type Break = [number, string];
@@ -99,6 +101,6 @@ export const fileText: Adapter<FileText, CodeChange> = {
   applyBatch(state, ops, origin) {
     if (!ops.length) return state;
     const next = ops.reduce((s, op) => fileText.apply(s, op, origin), state);
-    return { ...next, delta: ops.map(changes).reduce((a, b) => a.compose(b)) };
+    return { ...next, delta: joined(ops.map(changes).reduce((a, b) => a.compose(b))) };
   },
 };
