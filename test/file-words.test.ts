@@ -355,6 +355,19 @@ for (const first of ["ada", "bob"])
     }
   });
 
+for (const first of ["ada", "bob"])
+  test(`Enter in front of an indented line takes along what another types before its text (${first} is first)`, () => {
+    const host = new Host("start\n  foo\nend\n"),
+      ada = new Writer(host, 6),
+      bob = new Writer(host, 8);
+    ada.enter();
+    bob.type("# ");
+    for (const w of first === "ada" ? [ada, bob] : [bob, ada]) w.send();
+    for (const w of [ada, bob]) w.read();
+    const text = "start\n\n  # foo\nend\n";
+    assert.deepEqual([host.text, ada.text, bob.text], [text, text, text]);
+  });
+
 test("Enter before the spaces inside a line leaves them out, and others' words stay on their side", () => {
   const { host, ada, bob } = two("one  two", 3);
   ada.enter();
