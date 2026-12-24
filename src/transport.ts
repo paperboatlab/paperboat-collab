@@ -576,6 +576,8 @@ export abstract class Session<T> {
         if (this.asked) void this.settle();
         this.after();
       });
+      // a page that draws meanwhile shows the join, so it hears of the start too, or it wouldn't hear of the end
+      this.tell();
     }
     return this.settling;
   }
@@ -942,6 +944,10 @@ export abstract class Session<T> {
       !this.pending
     )
       void this.leave();
+    this.tell();
+  }
+  /** Says how the document is now, when it isn't as it was said last. */
+  private tell() {
     const s = this.status(),
       l = this.last;
     if (
