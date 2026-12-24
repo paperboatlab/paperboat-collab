@@ -1,6 +1,7 @@
 // A window's side of an ordered document session. Editor states own the pending
 // prefix and its inverses. This class owns the stream, requests and recovery.
 import { matchesPosition, type Entry, type Receipt } from "./core.js";
+import { LIMIT, UNFIT } from "./fit.js";
 
 export type Theirs = { epoch: number; version: number; text: string; doc?: unknown };
 export type Progress = {
@@ -87,6 +88,8 @@ export type LiveOptions = {
   slowMs?: number;
   /** How long to wait before words that couldn't be kept are offered again. */
   keepMs?: number;
+  /** Words too many to go to the host as a copy: the page has them, for a download. */
+  unkept?: (text: string) => void;
 };
 
 /** Typing is gathered this long before it is sent: a burst of letters is one request, and what one person types shows
@@ -96,8 +99,6 @@ const DEBOUNCE_MS = 100;
 export const STEPS = 1000;
 /** How long it is said at least that something typed here can't be saved. */
 const TOLD_MS = 10_000;
-/** What no text file holds: NUL, and half a character. */
-const UNFIT = /[\0\p{Cs}]/gu;
 /** How often an initial join may fail before the document is saved without live editing. */
 const REFUSALS = 8;
 
@@ -118,9 +119,14 @@ export abstract class Session<T> {
   /** The changes typed here and not sent are given up: the first `count` of them, or all. More may go with them. */
   protected abstract giveUp(count?: number): T | null;
   protected abstract prefix(count: number): string;
+  /** Why the file could never hold the text with the first `count` changes, when the page can tell. */
+  protected unfitting(_count: number): string | undefined {
+    return undefined;
+  }
   /** Before anything from outside changes the document: a view tells now of a caret or a letter it hasn't told of yet. */
   protected look() {}
   private readonly refusal?: LiveOptions["refusal"];
+  private readonly unkept?: LiveOptions["unkept"];
   private readonly window: string;
   private readonly ask: Ask;
   private readonly connected: () => boolean;
@@ -196,6 +202,7 @@ export abstract class Session<T> {
     this.slowMs = o.slowMs ?? 1000;
     this.keepMs = o.keepMs ?? 5000;
     this.refusal = o.refusal;
+    this.unkept = o.unkept;
   }
 
   /** Joins the document: the window shows it. */
@@ -851,16 +858,28 @@ export abstract class Session<T> {
   /** Kept as a version of their own, before the change that took their place. */
   private async keep(at: number | undefined, words: string): Promise<boolean> {
     const text = words.replace(UNFIT, "");
+    // more than a host reads in one request
+    if (this.unkept && text.length > 4 * LIMIT) return this.stays(text);
     const session = this.hosts,
       version = session === this.session ? at : undefined; // a place in this page's session is none in the host's new one
     try {
       const r = await this.ask("keep", { window: this.window, path: this.path, session, version, text });
       // the server doesn't have this window in the document: it joins again, and the words are asked for once more
       if (r.status === 409 && !r.body?.busy) void this.rejoin();
-      return r.status === 200 && r.body?.kept === true;
+      if (r.status === 409) return false;
+      if (r.status === 200 && r.body?.kept === true) return true;
     } catch {
-      return false;
+      /* nothing answers, or not to that much */
     }
+    // One try with more than a file may be: on a slow line, each would take all of it, and nothing else goes meanwhile.
+    return !!this.unkept && text.length > LIMIT && this.connected() && this.stays(text);
+  }
+  /** Words that stay with the page alone, and this person is told. */
+  private stays(text: string): true {
+    this.unkept?.(text);
+    const said = this.unfit?.said ?? "What you typed has no place in this file any more.";
+    this.unfit = { said, copy: " Download a copy to keep it.", at: Date.now() };
+    return true;
   }
   /** Register the recovery before the transaction can announce Saved or let a parked window leave. */
   private rebased(version: number | undefined, got: Rebased<T>, kept?: string) {
@@ -966,7 +985,10 @@ export abstract class Session<T> {
   private async once(): Promise<boolean> {
     const live = this.live,
       mine = this.encode(this.most),
+      why = this.unfitting(mine.length),
       last = this.sending;
+    // The host would refuse it, and it may be more than a host reads at all.
+    if (why) return this.cannot(mine.length, why);
     let r: Answer;
     const session = this.session;
     // The same steps on the same base keep their name: the server knows a batch it has already taken.

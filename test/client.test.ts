@@ -14,13 +14,14 @@ const path = "Models/Pendulum.mo";
 function browser(t: TestContext, text: string) {
   const disk = { text, kept: [] as string[], full: false };
   // `actor`: who is signed in; a new sign-in is a new one
-  // `slow`: what its answers wait for
+  // `slow`: what its answers wait for; `sent`: the routes asked, in order
   const server = {
     up: true,
     signedIn: true,
     actor: "first",
     host: undefined as unknown as LiveFile,
     asked: 0,
+    sent: [] as string[],
     slow: undefined as Promise<void> | undefined,
   };
   const streams = new Map<string, Stream>();
@@ -91,6 +92,7 @@ function browser(t: TestContext, text: string) {
     const scope = { workspace: "hub", document: path, actor: body.window, window: body.window };
     const reply = server.host.handle(scope, url.slice("live/".length) as LiveRoute, body);
     server.asked++;
+    server.sent.push(url.slice("live/".length));
     await server.slow;
     return answer(reply.status, reply.body);
   };
@@ -244,7 +246,9 @@ test("what another types reaches an open view, outside its undo history", async 
   assert.equal(resets, 0);
 });
 
-const large = "x".repeat(8 << 20);
+const MB = 1 << 20,
+  line = `${"x".repeat(63)}\n`,
+  large = "x".repeat(8 * MB);
 for (const [what, words, why] of [
   [
     "a character that no file holds",
@@ -302,15 +306,14 @@ for (const undone of [false, true])
         () => assert.fail("the view was made again"),
       ),
     );
-    mine.change(0, 0, "// ");
-    await until(() => host.disk.text === `// ${saved}`);
     let answer = () => {};
     host.server.slow = new Promise((done) => {
       answer = done;
     });
     host.server.asked = 0;
+    mine.change(0, 0, "// ");
     mine.change(9, 20, "a\0b"); // "A" and the line below it
-    await until(() => host.server.asked === 1);
+    await until(() => host.server.asked === 1); // the first of the two is on its way
     if (undone) undo(mine);
     else mine.change(12, 12, " and on");
     answer();
@@ -353,6 +356,76 @@ test("while no copy can be kept of what the file can't hold, the page has it", a
   await until(() => session.status().head === "saved");
   assert.equal(session.status().why, `${why} A copy without it is kept.`);
   assert.deepEqual([host.disk.kept.length, recovery.size], [1, 0]);
+});
+
+test("what makes a file too large isn't sent; its copy goes once, or stays with the page when a host can't read so much", async (t) => {
+  const host = browser(t, "model A\nend A;\n"),
+    { session, recovery, depart } = await host.page();
+  const type = async (words: string) => {
+    session.edit(ChangeSet.of({ from: 0, insert: words }, session.state.editor.doc.length));
+    await until(() => session.status().head === "saved" && host.disk.text === session.text);
+  };
+  const paste = async (size: number, copy: string) => {
+    host.server.sent = [];
+    session.edit(ChangeSet.of({ from: 0, insert: line.repeat(size / 64) }, session.state.editor.doc.length));
+    const why = `What you typed can't be saved in this file: it would be larger than 8 MB. ${copy}`;
+    await until(() => session.status().why === why && session.status().head === "saved");
+    await type("// next\n");
+  };
+  await paste(9 * MB, "A copy is kept.");
+  assert.deepEqual(host.server.sent, ["keep", "steps"]);
+  assert.deepEqual([host.disk.kept.length, recovery.size], [1, 0]);
+  await paste(33 * MB, "Download a copy to keep it.");
+  assert.deepEqual(host.server.sent, ["steps"]);
+  assert.deepEqual([host.disk.kept.length, recovery.size], [1, 1]);
+  assert.equal([...recovery][0], `${line.repeat((33 * MB) / 64)}// next\nmodel A\nend A;\n`);
+  assert.equal(await depart(), true);
+});
+
+test("a large copy that the host doesn't take is offered once, and what is typed next is saved", async (t) => {
+  const host = browser(t, "model A\nend A;\n"),
+    { session, recovery } = await host.page();
+  host.disk.full = true;
+  host.server.sent = [];
+  session.edit(ChangeSet.of({ from: 0, insert: large }, 15));
+  await until(() => recovery.size === 1 && session.status().head === "saved");
+  assert.match(session.status().why ?? "", / larger than 8 MB\. Download a copy to keep it\.$/);
+  session.edit(ChangeSet.of({ from: 0, insert: "// next\n" }, 15));
+  await until(() => host.disk.text === "// next\nmodel A\nend A;\n");
+  assert.deepEqual(host.server.sent, ["keep", "steps"]);
+});
+
+test("a paste too large for a copy waits offline, and is the page's to download when the file is another one by then", async (t) => {
+  const host = browser(t, "model A\nend A;\n"),
+    { session, recovery, resume } = await host.page();
+  host.server.up = false;
+  host.drop();
+  session.edit(ChangeSet.of({ from: 0, insert: line.repeat((33 * MB) / 64) }, 15));
+  host.disk.text = "model B\nend B;\n";
+  host.restart();
+  host.server.sent = [];
+  host.server.up = true;
+  resume();
+  await until(() => session.status().head === "saved" && session.text === host.disk.text);
+  assert.equal(session.status().why, "What you typed has no place in this file any more. Download a copy to keep it.");
+  assert.equal(recovery.size, 1);
+  assert.deepEqual(host.server.sent, ["join"]);
+});
+
+test("a file of just 8 MB is one, whatever its letters and line ends, and a letter more is given up", async (t) => {
+  // 3 bytes, lines of 64, and 61
+  const text = `\ufeff${`${"é".repeat(31)}\r\n`.repeat((8 * MB) / 64 - 1)}${"x".repeat(61)}`;
+  assert.equal(Buffer.byteLength(text), 8 * MB);
+  const host = browser(t, text.slice(0, -1)),
+    { session } = await host.page();
+  host.server.sent = [];
+  const end = () => session.state.editor.doc.length;
+  session.edit(ChangeSet.of({ from: end(), insert: "x" }, end()));
+  await until(() => session.status().head === "saved" && host.disk.text === text);
+  session.edit(ChangeSet.of({ from: end(), insert: "x" }, end()));
+  await until(() => host.disk.kept.length === 1 && session.status().head === "saved");
+  assert.equal(host.disk.text, text);
+  assert.deepEqual(host.server.sent, ["steps", "keep"]);
 });
 
 test("the page says that something can't be saved for a while, also to somebody who is just leaving the file", async (t) => {
