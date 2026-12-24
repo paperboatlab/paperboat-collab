@@ -145,13 +145,23 @@ export function mapSelection(selection: Range, operation: CodeChange) {
     return change.mapPos(gone ? pos + bias : pos, bias);
   });
 }
-/** The person's own selection after a peer's change that made `state`; nothing where CodeMirror finds it by itself. A
- *  change with a selection counts there as a move of the person's own, and closes an open completion list. */
-export function follow(
-  selection: EditorSelection,
-  delta: ChangeSet,
-  { editor, typed }: { editor: { doc: Text }; typed?: number },
-) {
+/** One change of the others, and where the last letter typed here ended after it. */
+export type Step = { delta: ChangeSet; typed?: number };
+/** Where a caret in `doc` is after the others' changes. They come one after the other, as if each had come alone: in one
+ *  change, letters that go on with a word can't be told from what somebody else typed over the text behind it. */
+function caret(head: number, doc: Text, steps: readonly Step[]) {
+  for (const { delta, typed } of steps) {
+    const at = delta.mapPos(head, -1),
+      behind = delta.mapPos(head, 1);
+    doc = delta.apply(doc);
+    head = at !== behind && at !== typed && /\S\S/.test(doc.sliceString(at - 1, at + 1)) ? behind : at;
+  }
+  return head;
+}
+/** The person's own selection in `doc` after the others' changes `steps`, all of them `delta`; nothing where CodeMirror
+ *  finds it by itself. A change with a selection counts there as a move of the person's own, and closes an open
+ *  completion list. */
+export function follow(selection: EditorSelection, doc: Text, delta: ChangeSet, steps: readonly Step[]) {
   const change = joined(delta);
   const own = EditorSelection.create(
     selection.ranges.map((range) => {
@@ -159,10 +169,8 @@ export function follow(
         const { anchor, head } = mapSelection(range, change);
         return EditorSelection.range(anchor, head, range.goalColumn);
       }
-      const at = change.mapPos(range.head, -1),
-        behind = change.mapPos(range.head, 1),
-        cut = at !== behind && at !== typed && /\S\S/.test(editor.doc.sliceString(at - 1, at + 1));
-      return cut ? EditorSelection.cursor(behind) : range.map(change);
+      const head = caret(range.head, doc, steps);
+      return head === delta.mapPos(range.head, -1) ? range.map(delta) : EditorSelection.cursor(head);
     }),
     selection.mainIndex,
   );
