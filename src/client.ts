@@ -12,7 +12,7 @@ import {
   Transaction,
 } from "@codemirror/state";
 import { EditorView, type ViewUpdate } from "@codemirror/view";
-import { type CodeChange, follow } from "./code.js";
+import { type CodeChange, follow, type Step } from "./code.js";
 import { DocumentSession } from "./document.js";
 import { type Break, type FileText, fileText, formatted, mapBreak } from "./text.js";
 import type { Ask, LiveOptions, Session } from "./transport.js";
@@ -159,8 +159,9 @@ export type FollowedSession = {
   /** The view the others' changes go in, while it is followed. */
   view?: () => EditorView | null;
   watch(listener: () => void): () => void;
-  /** `delta`: the change that made this state. `typed`: where the last letter typed here ended. */
-  readonly state: { delta?: ChangeSet | null; editor: { doc: Text }; typed?: number };
+  /** `delta`: the change that made this state; `steps`: the others' changes it is made of, when there are several.
+   *  `typed`: where the last letter typed here ended. */
+  readonly state: { delta?: ChangeSet | null; steps?: readonly Step[]; editor: { doc: Text }; typed?: number };
 };
 
 /** Puts what others change into the view's editor; `reset` when the view has to be made again. */
@@ -168,13 +169,13 @@ export function followView(session: FollowedSession, view: () => EditorView | nu
   session.view = view;
   const off = session.watch(() => {
     const v = view(),
-      delta = session.state.delta;
+      { delta, typed } = session.state;
     if (!v || !delta || delta.length !== v.state.doc.length || !delta.apply(v.state.doc).eq(session.state.editor.doc))
       return reset();
     try {
       v.dispatch({
         changes: delta,
-        selection: follow(v.state.selection, delta, session.state),
+        selection: follow(v.state.selection, v.state.doc, delta, session.state.steps ?? [{ delta, typed }]),
         // an editor that sends its changes itself has no `fileTextHistory`, and its history crosses the same way
         effects: v.state.facet(EditorView.updateListener).includes(uncross)
           ? []

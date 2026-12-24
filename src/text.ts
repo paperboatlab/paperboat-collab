@@ -1,13 +1,13 @@
 // A text file as one shared document: CodeMirror changes, keeping the file's byte order mark and each line's own end.
 // Pages and hosts read the same adapter.
 import { type ChangeDesc, type ChangeSet, MapMode, Transaction } from "@codemirror/state";
-import { code, type Code, type CodeChange, joined } from "./code.js";
+import { code, type Code, type CodeChange, joined, type Step } from "./code.js";
 import type { Adapter } from "./document.js";
 
 /** `endings`: the end of each line but the last, as the file has it. `delta`: the change that made this state. After a
  *  batch, what was typed over a word is one replacement in it: what an editor keeps of a selection stays out of the
- *  word. */
-export type FileText = Code & { endings: string[]; delta?: ChangeSet };
+ *  word. `steps`: the changes of the batch, one by one. */
+export type FileText = Code & { endings: string[]; delta?: ChangeSet; steps?: Step[] };
 /** A line end a change brings: its position in the text after the change, and which it is. */
 export type Break = [number, string];
 
@@ -96,11 +96,16 @@ export const fileText: Adapter<FileText, CodeChange> = {
     // CR to CRLF and retain the LF. A new join infers the same insertion style.
     for (let n = 1; n < endings.length; n++)
       if (endings[n - 1] === "\r" && endings[n] === "\n" && doc.line(n + 1).length === 0) endings[n - 1] = "\r\n";
-    return { ...next, endings, eol: endings[0] ?? "\n", delta };
+    return { ...next, endings, eol: endings[0] ?? "\n", delta, steps: [{ delta, typed: next.typed }] };
   },
   applyBatch(state, ops, origin) {
     if (!ops.length) return state;
-    const next = ops.reduce((s, op) => fileText.apply(s, op, origin), state);
-    return { ...next, delta: joined(ops.map(changes).reduce((a, b) => a.compose(b))) };
+    const steps: Step[] = [];
+    const next = ops.reduce((s, op) => {
+      const made = fileText.apply(s, op, origin);
+      steps.push(...(made.steps ?? []));
+      return made;
+    }, state);
+    return { ...next, delta: joined(ops.map(changes).reduce((a, b) => a.compose(b))), steps };
   },
 };

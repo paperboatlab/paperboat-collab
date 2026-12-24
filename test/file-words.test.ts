@@ -122,6 +122,10 @@ class Writer {
     for (const letter of letters)
       this.apply(this.state.update(this.state.replaceSelection(letter), { userEvent: "input.type" }));
   }
+  /** Something in the place of what is selected. */
+  replace(text: string) {
+    this.apply(this.state.update(this.state.replaceSelection(text)));
+  }
   read() {
     this.page.read();
   }
@@ -709,6 +713,30 @@ test("three people type at one place at random: everyone's lines stay in one pie
     assert.equal(host.text, typed, `seed ${seed}: redo put it elsewhere`);
   }
 });
+
+for (const [what, letters, line] of [
+  ["types over", "C", "one adabC"],
+  ["takes out", "", "one adab"],
+] as const)
+  test(`the caret stays behind the word somebody goes on with when a third person ${what} the text behind it`, () => {
+    for (const adaFirst of [true, false]) {
+      const { host, ada, bob } = two("one two", 4),
+        cyd = new Writer(host, 0);
+      ada.type("a");
+      ada.send();
+      cyd.read();
+      bob.read();
+      bob.select(5);
+      ada.type("da");
+      cyd.select(5, 8);
+      cyd.replace(letters);
+      for (const writer of adaFirst ? [ada, cyd] : [cyd, ada]) writer.send();
+      bob.read(); // both at once
+      bob.type("b");
+      bob.send();
+      assert.equal(host.text, `${line}\nend\n`);
+    }
+  });
 
 test("three people type over words and beside them at random: no word is cut, and no letter goes unseen", () => {
   for (let seed = 1; seed <= 100; seed++) {
