@@ -3,7 +3,7 @@
 import { invertedEffects, isolateHistory } from "@codemirror/commands";
 import {
   type ChangeDesc,
-  type ChangeSet,
+  ChangeSet,
   EditorSelection,
   EditorState,
   type Extension,
@@ -82,6 +82,29 @@ function uncross({ view }: ViewUpdate) {
 }
 const uncrossed = EditorView.updateListener.of(uncross);
 
+// Enter beside spaces takes them out and begins the new line in one replacement. What others type at its end would
+// then go to the new line, into this person's words. So it is sent as two changes: the new line, and then the spaces out.
+function apart(change: ChangeSet, { doc, selection }: EditorState) {
+  const put: { from: number; to?: number; insert: Text }[] = [],
+    out: { from: number; to: number }[] = [];
+  change.iterChanges((from, to, _a, _b, insert) => {
+    if (insert.lines > 1 && !insert.line(1).length && /^[^\S\n]+$/.test(doc.sliceString(from, to))) {
+      // the new line goes where the caret was, so that what others type before the text behind it stays with that text;
+      // on a blank line it goes behind all the spaces, and their words stay on the old line
+      const line = doc.lineAt(from),
+        blank = from === line.from && to === line.to,
+        at = blank ? to : (selection.ranges.find((r) => r.from >= from && r.from <= to)?.from ?? from);
+      put.push({ from: at, insert });
+      if (from < at) out.push({ from, to: at });
+      if (at < to) out.push({ from: at, to });
+    } else put.push({ from, to, insert });
+  });
+  if (!out.length) return [change];
+  const first = ChangeSet.of(put, change.length);
+  const moved = out.map(({ from, to }) => ({ from: first.mapPos(from, 1), to: first.mapPos(to, -1) }));
+  return [first, ChangeSet.of(moved, first.newLength)];
+}
+
 /** For the view's editor, beside its `history()`: sends what this person types, and keeps the line ends an undo has to
  *  bring back. Changes marked remote are the others' and are neither sent nor undone. */
 export function fileTextHistory(session: FileTextSession): Extension {
@@ -114,12 +137,17 @@ export function fileTextHistory(session: FileTextSession): Extension {
     EditorView.updateListener.of((u) => {
       for (const tr of u.transactions) {
         if (!tr.docChanged || tr.annotation(Transaction.remote)) continue;
-        const breaks: Break[] = [];
-        tr.changes.iterChanges((_a, _b, from, _to, text) => {
-          for (let n = 1; n < text.lines; n++) breaks.push([from + text.line(n).to, session.state.eol]);
+        const changes = apart(tr.changes, tr.startState).map((change, i, all) => {
+          const breaks: Break[] = [];
+          change.iterChanges((_a, _b, from, _to, text) => {
+            for (let n = 1; n < text.lines; n++) breaks.push([from + text.line(n).to, session.state.eol]);
+          });
+          // an undo's line ends are where the whole change leaves them
+          if (i === all.length - 1)
+            for (const e of tr.effects) if (e.is(restore)) for (const entry of e.value.breaks) breaks.push(entry);
+          return formatted(change, breaks);
         });
-        for (const e of tr.effects) if (e.is(restore)) for (const entry of e.value.breaks) breaks.push(entry);
-        session.edit(formatted(tr.changes, breaks));
+        session.editBatch(changes);
       }
     }),
     uncrossed,
