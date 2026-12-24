@@ -188,6 +188,41 @@ for (const Editor of [Rich, CodeEditor])
     });
 
 for (const Editor of [Rich, CodeEditor])
+  test(`${Editor.name} tells a page that draws during a late join when the document is saved again`, async () => {
+    const host = ordered("one"),
+      heads: string[] = [];
+    let answered: Promise<void> | undefined, answer!: () => void;
+    const a = new Editor({
+      window: "a",
+      path: target.document,
+      text: "red",
+      connected: () => true,
+      later: () => {},
+      async ask(route) {
+        if (route !== "join") return { status: 200, body: {} };
+        await answered;
+        return { status: 200, body: { session: host.id, epoch: host.epoch, version: 0, text: "red", saved: true } };
+      },
+    });
+    a.subscribe((s) => heads.push(s.head));
+    a.show();
+    await turn();
+    await a.part();
+    assert.equal(heads.at(-1), "saved");
+    heads.length = 0;
+    answered = new Promise((done) => {
+      answer = done;
+    });
+    a.show();
+    await turn();
+    assert.equal(a.status().head, "saving");
+    answer();
+    await turn();
+    assert.equal(a.status().head, "saved");
+    assert.deepEqual(heads, ["saving", "saved"]);
+  });
+
+for (const Editor of [Rich, CodeEditor])
   test(`${Editor.name} keeps an ACK that overtakes an in-flight join of the same session`, async () => {
     const jobs: (() => void)[] = [];
     let ack!: () => void,
