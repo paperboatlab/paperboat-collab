@@ -1,13 +1,15 @@
 // A page's side of one shared text file: its session with the host, the edits its view makes and their history, and
 // the stream and socket that carry them.
-import { invertedEffects, isolateHistory } from "@codemirror/commands";
+import { historyField, invertedEffects, isolateHistory } from "@codemirror/commands";
 import {
   type AnnotationType,
   type ChangeDesc,
   ChangeSet,
+  Compartment,
   EditorSelection,
   EditorState,
   type Extension,
+  Prec,
   StateEffect,
   type Text,
   Transaction,
@@ -18,6 +20,9 @@ import { DocumentSession } from "./document.js";
 import { type Break, type FileText, fileText, formatted, mapBreak, whole } from "./text.js";
 import type { Ask, LiveOptions, Session } from "./transport.js";
 import { SessionSocket } from "./websocket.js";
+
+/** Changes of the view that its undo history can't be moved over: it begins again with them. */
+const afresh = new WeakSet<ChangeSet>();
 
 export class FileTextSession extends DocumentSession<FileText, CodeChange> {
   /** The view the others' changes go in (`followView`). */
@@ -50,16 +55,42 @@ export class FileTextSession extends DocumentSession<FileText, CodeChange> {
   get confirmedLength() {
     return this.live.base.editor.doc.length;
   }
+  /** The view goes on as if somebody else had taken the changes given up back. What was typed after them stays, but not
+   *  where it took out something of theirs: that may be their undo, which would put the text they had replaced in twice. */
+  protected giveUp(count = Number.POSITIVE_INFINITY) {
+    const live = this.live,
+      { doc } = live.base.editor,
+      typed = this.pendingChanges;
+    let gone = typed.slice(0, count).reduce((a, b) => a.compose(b), ChangeSet.empty(doc.length)),
+      left = live.unconfirmed.slice(count),
+      again = false;
+    const rest = typed.slice(count).reduce((a, b) => a.compose(b), ChangeSet.empty(gone.newLength));
+    gone.iterChangedRanges((from, to, start, end) => {
+      again ||= to > from;
+      if (to > from && left.length)
+        rest.iterChangedRanges((a, b) => {
+          if (start === end || (a < b && a < end && b > start)) left = [];
+        }, true);
+    }, true);
+    if (!left.length) gone = gone.compose(rest);
+    const base = fileText.apply(live.base, gone, "peer"),
+      update = this.receive([gone.invert(doc).toJSON()], { ...live, base, unconfirmed: left });
+    if (!update) return super.giveUp();
+    const model = this.ordered({ ...update.tr, base: live.base });
+    // the view's history would still bring that text back, too
+    if (again && model.current.delta) afresh.add(model.current.delta);
+    return { ...model, version: live.version };
+  }
+  protected receive(steps: unknown[], model = this.live) {
+    const update = super.receive(steps, model);
+    if (update) update.tr = this.ordered(update.tr);
+    return update;
+  }
   // Another's insert can separate a CR and an LF which touched only here. The host's order of line ends holds, and
   // the change that updates the view stays as it is, with its history.
-  protected receive(steps: unknown[]) {
-    const update = super.receive(steps);
-    if (update?.tr.unconfirmed.length) {
-      const { base, current, unconfirmed } = update.tr;
-      const ordered = unconfirmed.reduce((state, { change }) => fileText.apply(state, change, "peer"), base);
-      update.tr.current = { ...current, endings: ordered.endings, eol: ordered.eol };
-    }
-    return update;
+  private ordered(model: typeof this.live) {
+    const { endings, eol } = model.unconfirmed.reduce((s, { change }) => fileText.apply(s, change, "peer"), model.base);
+    return { ...model, current: { ...model.current, endings, eol } };
   }
 }
 
@@ -117,10 +148,17 @@ function apart(change: ChangeSet, { doc, selection }: EditorState) {
   return [first, ChangeSet.of(moved, first.newLength)];
 }
 
+const past = new Compartment();
+/** An undo history with nothing in it, ahead of the one the editor has. */
+const none = () =>
+  Prec.highest(historyField.init(() => EditorState.create({ extensions: historyField }).field(historyField)));
+
 /** For the view's editor, beside its `history()`: sends what this person types, and keeps the line ends an undo has to
  *  bring back. Changes marked remote are the others' and are neither sent nor undone. */
 export function fileTextHistory(session: FileTextSession): Extension {
   return [
+    past.of([]),
+    EditorState.transactionExtender.of((tr) => (afresh.has(tr.changes) ? { effects: past.reconfigure(none()) } : null)),
     // The editor's history holds whole characters, too: an undo would bring half of one back where another took it out.
     EditorState.transactionFilter.of((tr) => {
       if (!tr.docChanged || tr.annotation(Transaction.remote)) return tr;
@@ -341,8 +379,9 @@ export function connect<S extends Session<unknown> = FileTextSession>(options: C
         off();
       };
     },
-    /** Leaves the file. False when something is not written yet: the window stays on it. */
+    /** Leaves the file. False when something is not written yet, or could not be just now: the window stays on it. */
     async depart() {
+      const { why } = session.status();
       await session.part();
       const status = session.status();
       if (
@@ -352,7 +391,8 @@ export function connect<S extends Session<unknown> = FileTextSession>(options: C
         !status.off &&
         !status.gone &&
         !session.pending &&
-        status.head === "saved"
+        status.head === "saved" &&
+        (!status.why || status.why === why)
       ) {
         await session.close();
         return !closed;

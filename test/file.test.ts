@@ -172,13 +172,41 @@ test("what a file can't hold is refused and leaves the text as it was", () => {
   const hub = shared(),
     a = hub.scope("a");
   const base = hub.host.order.position;
-  for (const words of ["\0", "\ud800", "x".repeat((8 << 20) + 1)]) {
+  const sign = "it has a character that a text file can't hold";
+  for (const [words, why] of [
+    ["\0", sign],
+    ["\ud800", sign],
+    ["x".repeat(8 << 20), "it would be larger than 8 MB"],
+  ]) {
     const step = ChangeSet.of({ from: 0, insert: words }, model.length).toJSON();
-    assert.equal(hub.host.handle(a, "steps", { ...base, steps: [step] }).status, 422);
+    assert.deepEqual(hub.host.handle(a, "steps", { ...base, steps: [step] }), { status: 422, body: { why } });
   }
-  assert.equal(hub.host.handle(a, "steps", { ...base, steps: [["not a change"]] }).status, 422);
+  const unread = hub.host.handle(a, "steps", { ...base, steps: [["not a change"]] });
+  assert.deepEqual(unread, { status: 422, body: { why: undefined } });
   assert.equal(hub.host.head().version, 0);
   assert.equal(hub.disk.writes, 0);
+});
+
+test("a gesture that the file can't hold goes as a whole, and what was done before it is saved", async () => {
+  const hub = shared(),
+    session = hub.client("a");
+  await hub.drain();
+  insert(session, "Real phi", "(start = 0.1)");
+  let { editor } = session.state;
+  const gesture = ["Real x;", "\0", "Real y;"].map((words) => {
+    const tr = editor.update({ changes: { from: 0, insert: words } });
+    editor = tr.state;
+    return tr;
+  });
+  session.editBatch(gesture);
+  await hub.drain();
+  const saved = model.replace("Real phi", "Real phi(start = 0.1)");
+  assert.equal(hub.disk.text, saved);
+  assert.equal(session.text, saved);
+  assert.deepEqual(hub.kept, [`Real y;Real x;${saved}`]);
+  insert(session, "Real phi", " ");
+  await hub.drain();
+  assert.equal(hub.disk.text, saved.replace("Real phi", "Real phi "));
 });
 
 test("a batch asked twice is applied once", () => {

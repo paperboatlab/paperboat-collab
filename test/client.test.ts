@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { history, undo } from "@codemirror/commands";
+import { history, redo, undo } from "@codemirror/commands";
 import { ChangeSet, EditorState, type Transaction } from "@codemirror/state";
 import { EditorView, type ViewUpdate } from "@codemirror/view";
 import { type Connection, connect, fileTextHistory, followView } from "@paperboatlab/collab/client";
@@ -12,9 +12,17 @@ const path = "Models/Pendulum.mo";
 
 /** A host over a file in memory, and the browser's stream, routes and socket to it. */
 function browser(t: TestContext, text: string) {
-  const disk = { text };
+  const disk = { text, kept: [] as string[], full: false };
   // `actor`: who is signed in; a new sign-in is a new one
-  const server = { up: true, signedIn: true, actor: "first", host: undefined as unknown as LiveFile };
+  // `slow`: what its answers wait for
+  const server = {
+    up: true,
+    signedIn: true,
+    actor: "first",
+    host: undefined as unknown as LiveFile,
+    asked: 0,
+    slow: undefined as Promise<void> | undefined,
+  };
   const streams = new Map<string, Stream>();
   const restart = () => {
     server.host = liveFile({
@@ -25,7 +33,7 @@ function browser(t: TestContext, text: string) {
         unchanged();
         disk.text = next;
       },
-      keep: () => true,
+      keep: (copy) => !disk.full && !!disk.kept.push(copy),
       allowed: () => true,
       emit(event, except) {
         for (const [id, stream] of streams)
@@ -82,6 +90,8 @@ function browser(t: TestContext, text: string) {
     if (!streams.has(body.window)) return answer(409, { missingWindow: true });
     const scope = { workspace: "hub", document: path, actor: body.window, window: body.window };
     const reply = server.host.handle(scope, url.slice("live/".length) as LiveRoute, body);
+    server.asked++;
+    await server.slow;
     return answer(reply.status, reply.body);
   };
   // Node has not all of a browser's globals, and what it has is put back
@@ -232,6 +242,140 @@ test("what another types reaches an open view, outside its undo history", async 
   await until(() => view.state.doc.toString() === "model A\n  Real x;\nend A;\n");
   assert.equal(undo({ state: view.state, dispatch: view.dispatch }), false);
   assert.equal(resets, 0);
+});
+
+const large = "x".repeat(8 << 20);
+for (const [what, words, why] of [
+  [
+    "a character that no file holds",
+    "a\0b\n",
+    "it has a character that a text file can't hold. A copy without it is kept.",
+  ],
+  ["more than a file may have", large, "it would be larger than 8 MB. A copy is kept."],
+])
+  test(`${what} goes into a copy: the rest that was typed is saved, and an undo doesn't bring it back`, async (t) => {
+    const host = browser(t, "model A\nend A;\n"),
+      ada = await host.page(),
+      bob = await host.page(),
+      mine = editor(ada);
+    t.after(
+      followView(
+        ada.session,
+        () => shown(mine),
+        () => assert.fail("the view was made again"),
+      ),
+    );
+    mine.change(8, 8, "  Real before;\n");
+    mine.change(23, 23, words);
+    mine.change(23 + words.length, 23 + words.length, "  Real after;\n");
+    editor(bob).change(0, 0, "// theirs\n");
+    const { doc } = mine.state;
+    const saved = "// theirs\nmodel A\n  Real before;\n  Real after;\nend A;\n";
+    await until(() => host.disk.text === saved && ada.session.status().head === "saved");
+    assert.equal(ada.session.status().why, `What you typed can't be saved in this file: ${why}`);
+    assert.deepEqual(
+      host.disk.kept.map((copy) => copy.replace("// theirs\n", "")),
+      [doc.toString().replace("\0", "")],
+    );
+    assert.equal(ada.recovery.size, 0);
+    assert.equal(mine.state.doc.toString(), saved);
+    assert.equal(bob.session.text, saved);
+    assert.equal(bob.session.status().why, undefined);
+    while (undo(mine)) assert.ok(mine.state.doc.length <= saved.length);
+    assert.equal(mine.state.doc.toString(), "// theirs\nmodel A\nend A;\n");
+    while (redo(mine));
+    assert.equal(mine.state.doc.toString(), saved);
+    await until(() => host.disk.text === saved && ada.session.status().head === "saved");
+    assert.equal(host.disk.kept.length, 1);
+  });
+
+for (const undone of [false, true])
+  test(`what a file can't hold leaves the text it was put over, once${undone ? ", also when that was undone meanwhile" : ""}`, async (t) => {
+    const saved = "model A\r\n  Real x;\r\nend A;\n",
+      host = browser(t, saved),
+      ada = await host.page(),
+      mine = editor(ada);
+    t.after(
+      followView(
+        ada.session,
+        () => shown(mine),
+        () => assert.fail("the view was made again"),
+      ),
+    );
+    mine.change(0, 0, "// ");
+    await until(() => host.disk.text === `// ${saved}`);
+    let answer = () => {};
+    host.server.slow = new Promise((done) => {
+      answer = done;
+    });
+    host.server.asked = 0;
+    mine.change(9, 20, "a\0b"); // "A" and the line below it
+    await until(() => host.server.asked === 1);
+    if (undone) undo(mine);
+    else mine.change(12, 12, " and on");
+    answer();
+    await until(() => ada.session.status().head === "saved" && host.disk.kept.length === 1);
+    assert.equal(host.disk.text, undone ? `// ${saved}` : `// ${saved.replace("x;", "x; and on")}`);
+    assert.equal(ada.session.text, host.disk.text);
+    assert.equal(mine.state.doc.toString(), host.disk.text.replaceAll("\r", ""));
+    assert.deepEqual(host.disk.kept, [undone ? `// ${saved}` : "// model ab and on\r\nend A;\n"]);
+    // the history begins again: nothing of it comes back, and what is typed from here on can be undone
+    assert.deepEqual([undo(mine), redo(mine)], [false, false]);
+    mine.change(0, 3, "");
+    assert.equal(undo(mine), true);
+    assert.equal(mine.state.doc.toString(), host.disk.text.replaceAll("\r", ""));
+  });
+
+test("a line break that goes with what a file can't hold leaves the lines beside it their own ends", async (t) => {
+  const host = browser(t, "a\nb\rc\n"),
+    { session } = await host.page();
+  session.edit(ChangeSet.of({ from: 4, insert: "\n\0" }, 6));
+  await until(() => host.disk.kept.length === 1 && session.status().head === "saved");
+  assert.equal(session.text, "a\nb\rc\n");
+  assert.equal(host.disk.text, session.text);
+});
+
+test("while no copy can be kept of what the file can't hold, the page has it", async (t) => {
+  const host = browser(t, "model A\nend A;\n"),
+    { session, recovery, subscribe } = await host.page();
+  const said: (string | undefined)[] = [];
+  t.after(subscribe(() => said.push(session.status().why)));
+  host.disk.full = true;
+  session.edit(ChangeSet.of({ from: 0, insert: "a\0b" }, 15));
+  await until(() => recovery.size === 1);
+  assert.deepEqual([...recovery], ["abmodel A\nend A;\n"]);
+  assert.equal(session.text, host.disk.text);
+  await until(() => said.length > 0 && session.status().head === "not saved");
+  const why = "What you typed can't be saved in this file: it has a character that a text file can't hold.";
+  assert.equal(session.status().why, why);
+  host.disk.full = false;
+  session.again();
+  await until(() => session.status().head === "saved");
+  assert.equal(session.status().why, `${why} A copy without it is kept.`);
+  assert.deepEqual([host.disk.kept.length, recovery.size], [1, 0]);
+});
+
+test("the page says that something can't be saved for a while, also to somebody who is just leaving the file", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 0 });
+  const host = browser(t, "model A\nend A;\n"),
+    { session, depart } = await host.page();
+  const type = async (words: string) => {
+    session.edit(ChangeSet.of({ from: 0, insert: words }, session.state.editor.doc.length));
+    await until(() => session.status().head === "saved" && host.disk.text === session.text);
+  };
+  session.edit(ChangeSet.of({ from: 0, insert: "\0" }, 15));
+  assert.equal(await depart(), false);
+  assert.match(session.status().why ?? "", /can't be saved/);
+  t.mock.timers.tick(9_000);
+  await type("// 1\n");
+  assert.match(session.status().why ?? "", /can't be saved/);
+  t.mock.timers.tick(2_000);
+  assert.match(session.status().why ?? "", /can't be saved/);
+  await type("// 2\n");
+  assert.equal(session.status().why, undefined);
+  session.edit(ChangeSet.of({ from: 0, insert: "\0" }, session.state.editor.doc.length));
+  assert.equal(await depart(), false);
+  assert.equal(await depart(), true);
 });
 
 test("a caret that a touch has just moved stays there when another's words come in", async (t) => {

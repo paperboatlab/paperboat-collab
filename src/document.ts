@@ -165,9 +165,13 @@ export class DocumentSession<S, O> extends Session<Model<S, O>> {
   protected prefix(count: number) {
     return this.adapter.write(this.confirmed(count));
   }
+  /** The first changes, at most `limit` of them, but never less than a whole gesture. */
   protected encode(limit: number) {
-    while (limit < this.model.unconfirmed.length && limit > 0 && !this.model.unconfirmed[limit - 1].end) limit--;
-    return this.model.unconfirmed.slice(0, limit).map(({ change }) => this.adapter.encode(change));
+    const { unconfirmed } = this.model;
+    let count = Math.min(limit, unconfirmed.length);
+    while (count > 0 && !unconfirmed[count - 1].end) count--;
+    count ||= unconfirmed.findIndex(({ end }) => end) + 1;
+    return unconfirmed.slice(0, count).map(({ change }) => this.adapter.encode(change));
   }
   protected set(meta: Update) {
     if ("ack" in meta) {
@@ -179,16 +183,16 @@ export class DocumentSession<S, O> extends Session<Model<S, O>> {
       });
     } else this.put({ ...this.model, ...meta });
   }
-  protected receive(steps: unknown[]) {
-    let { unconfirmed } = this.model;
+  protected receive(steps: unknown[], model = this.model) {
+    let { unconfirmed } = model;
     try {
       const decoded = steps.map((json) => this.adapter.decode(json));
-      const base = applyBatch(this.adapter, this.model.base, decoded, "peer");
+      const base = applyBatch(this.adapter, model.base, decoded, "peer");
       const rebased: O[] = [];
       let lost: string | null = null;
       for (let peer of decoded) {
         unconfirmed = unconfirmed.map(({ change, end }) => {
-          const [next, mapped] = this.adapter.rebase(change, peer, this.model.base);
+          const [next, mapped] = this.adapter.rebase(change, peer, model.base);
           if (this.adapter.superseded?.(change, next)) lost ??= this.text;
           peer = mapped;
           return { change: next, end };
@@ -197,7 +201,7 @@ export class DocumentSession<S, O> extends Session<Model<S, O>> {
       }
       let current: S;
       try {
-        current = applyBatch(this.adapter, this.model.current, rebased, "peer");
+        current = applyBatch(this.adapter, model.current, rebased, "peer");
       } catch {
         // A valid accepted batch can invalidate a pending gesture (e.g. an occupied port).
         if (!unconfirmed.length || !this.adapter.superseded) return null;
@@ -206,7 +210,7 @@ export class DocumentSession<S, O> extends Session<Model<S, O>> {
         unconfirmed = [];
       }
       return {
-        tr: { ...this.model, base, current, unconfirmed, version: this.version + steps.length },
+        tr: { ...model, base, current, unconfirmed, version: model.version + steps.length },
         lost,
       };
     } catch {
@@ -242,7 +246,7 @@ export class DocumentSession<S, O> extends Session<Model<S, O>> {
     };
     return { tr, lost: null };
   }
-  protected giveUp() {
+  protected giveUp(_count?: number): Model<S, O> {
     return { ...this.model, current: this.model.base, unconfirmed: [] };
   }
 }

@@ -56,7 +56,8 @@ export type LiveStatus = {
   /** A sealed document is only looked at: the session says who is here and sends nothing. */
   sealed: boolean;
   head: Head;
-  /** Why the file isn't written, when the server said. */
+  /** Why the file isn't written, when the server said; or, with nothing left to write, what of the typing here the file
+   *  could never take. */
   why?: string;
   /** Nothing answers: blocks are closed, what was typed waits. */
   away: boolean;
@@ -93,6 +94,10 @@ export type LiveOptions = {
 const DEBOUNCE_MS = 100;
 /** The server takes 5000 steps in one request at most; fewer at a time keeps an answer small. */
 export const STEPS = 1000;
+/** How long it is said at least that something typed here can't be saved. */
+const TOLD_MS = 10_000;
+/** What no text file holds: NUL, and half a character. */
+const UNFIT = /[\0\p{Cs}]/gu;
 /** How often an initial join may fail before the document is saved without live editing. */
 const REFUSALS = 8;
 
@@ -110,7 +115,8 @@ export abstract class Session<T> {
   protected abstract receive(steps: unknown[]): Rebased<T> | null;
   protected abstract resync(snapshot: Theirs, kept?: number, reopened?: boolean): Rebased<T>;
   protected abstract whole(snapshot: Theirs): T;
-  protected abstract giveUp(): T | null;
+  /** The changes typed here and not sent are given up: the first `count` of them, or all. More may go with them. */
+  protected abstract giveUp(count?: number): T | null;
   protected abstract prefix(count: number): string;
   /** Before anything from outside changes the document: a view tells now of a caret or a letter it hasn't told of yet. */
   protected look() {}
@@ -145,6 +151,10 @@ export abstract class Session<T> {
   /** Words that have no place in the document any more and couldn't be kept as a version yet: nothing is sent until they are. */
   private keeping: { version?: number; text: string }[] = [];
   private keepingNow = false;
+  /** What is said of a change the server can never take, and of its copy. */
+  private unfit?: { said: string; copy: string; at: number };
+  /** The changes one request takes: fewer while the one that the server can't take is looked for. */
+  private most = STEPS;
   /** Such words are on their way to being a version, and still shown (join). */
   private displacing = false;
   private queued = false;
@@ -337,11 +347,12 @@ export abstract class Session<T> {
               live.written !== live.version
             ? "saving"
             : "saved";
+    const why = this.held ?? (this.unfit && this.unfit.said + (this.keeping.length ? "" : this.unfit.copy));
     return {
       joined: this.joined,
       sealed: this.sealed,
       head,
-      ...(this.held ? { why: this.held } : {}),
+      ...(why ? { why } : {}),
       away: live.closed,
       gone: this.gone,
       off: this.off,
@@ -838,7 +849,8 @@ export abstract class Session<T> {
   // ── words that have no place in the document any more ──
 
   /** Kept as a version of their own, before the change that took their place. */
-  private async keep(at: number | undefined, text: string): Promise<boolean> {
+  private async keep(at: number | undefined, words: string): Promise<boolean> {
+    const text = words.replace(UNFIT, "");
     const session = this.hosts,
       version = session === this.session ? at : undefined; // a place in this page's session is none in the host's new one
     try {
@@ -945,6 +957,7 @@ export abstract class Session<T> {
     return this.running;
   }
   private async run() {
+    this.most = STEPS;
     while (this.wanted() && (await this.once())) {
       /* what was typed meanwhile goes too */
     }
@@ -952,7 +965,7 @@ export abstract class Session<T> {
   /** One request with what waits here. Whether to go on. */
   private async once(): Promise<boolean> {
     const live = this.live,
-      mine = this.encode(STEPS),
+      mine = this.encode(this.most),
       last = this.sending;
     let r: Answer;
     const session = this.session;
@@ -998,12 +1011,14 @@ export abstract class Session<T> {
           void this.settle();
           return false;
         }
+        if (this.unfit && Date.now() - this.unfit.at > TOLD_MS) this.unfit = undefined;
         this.set({ ack: mine.length, version: b.version });
       }
       return true;
     }
     if (r.status === 409 && interval(b)) return this.missed(b);
     if (r.status === 409 && b.resync && snapshot(b)) return this.given(b);
+    if (r.status === 422) return this.cannot(mine.length, typeof b.why === "string" ? b.why : undefined);
     // Any other answer is about this copy of the request alone. A browser sends a request again when the connection closes
     // before an answer comes, so the server may have taken an earlier copy: the batch is still in question.
     this.sending = sent;
@@ -1019,6 +1034,25 @@ export abstract class Session<T> {
     }
     this.refused(r);
     return false;
+  }
+  /** The server can never take these `count` changes. It may be for one of them alone: those before that one go first.
+   *  Then it is given up, with a copy of the page's text, and the page goes on from what the server has. */
+  private cannot(count: number, why?: string): boolean {
+    if (count > 1 && this.most > 1) {
+      this.most = Math.min(this.most, count) >> 1;
+      return true;
+    }
+    this.most = STEPS;
+    const lost = this.text,
+      tr = this.giveUp(count);
+    if (!tr) return false;
+    this.unfit = {
+      said: `What you typed can't be saved in this file${why ? `: ${why}` : ""}.`,
+      copy: why && lost.search(UNFIT) >= 0 ? " A copy without it is kept." : " A copy is kept.",
+      at: Date.now(),
+    };
+    this.rebased(this.live.version, { tr, lost });
+    return true;
   }
   private wait(ms: number): Promise<void> {
     return new Promise((done) => this.later(done, ms));
