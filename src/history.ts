@@ -200,9 +200,13 @@ function around(tr: Transform, step: Step, original: Step, maps: Mapping, exact:
     tr.doc.resolve(step.from).sameParent(tr.doc.resolve(step.to)) &&
     tr.doc.resolve(step.from).parent.isTextblock
   ) {
-    const runs = undoRanges(original, maps);
-    for (const run of runs) tr.step(run);
-    return runs.map((run) => run.getMap());
+    const runs = undoRanges(original, maps),
+      whole = new Transform(tr.doc);
+    // a run may begin in one line and end in the next, when another person made two lines of it
+    if (runs.every((run) => !whole.maybeStep(run).failed)) {
+      for (const run of runs) tr.step(run);
+      return runs.map((run) => run.getMap());
+    }
   }
   const { doc } = tr,
     range: Range = { from: step.from, to: step.to },
@@ -273,7 +277,9 @@ function twoLines(tr: Transform, step: ReplaceStep, $from: ResolvedPos, $to: Res
 const plainly = (tr: Transform, step: Step): StepMap[] | null =>
   tr.maybeStep(step).failed ? null : [tr.mapping.maps[tr.mapping.maps.length - 1]];
 
-/** The newest change of `branch` taken back, as prosemirror-history's popEvent does it when others' changes are kept. */
+/** The newest change of `branch` taken back, as prosemirror-history's popEvent does it when others' changes are kept.
+ *  A change may put something back and take something away: a block moved goes back to its old place and leaves the new
+ *  one. With nowhere to put it back, taking it away would lose it, so then all of the change stays. */
 function pop(branch: Branch, state: EditorState) {
   const { items } = branch;
   const exact = state.plugins.some((p) => p.spec.historyPreserveItems);
@@ -287,6 +293,7 @@ function pop(branch: Branch, state: EditorState) {
   const Bare = items.get(end).constructor, // an item with a map only
     before: Item[] = [],
     after: Item[] = [];
+  let stays = false;
   for (let i = items.length - 1; i >= end; i--) {
     const item = items.get(i);
     if (!item.step) {
@@ -298,6 +305,7 @@ function pop(branch: Branch, state: EditorState) {
     const since = maps.slice(mapFrom),
       step = item.step.map(since),
       done = step && around(tr, step, item.step, since, exact);
+    if (!done && item.step instanceof ReplaceStep && item.step.slice.size) stays = true;
     mapFrom--;
     done?.forEach((map, n) => {
       after.push(new Bare(map, undefined, undefined, n ? undefined : after.length + before.length));
@@ -306,11 +314,10 @@ function pop(branch: Branch, state: EditorState) {
     if (item.selection) selection = item.selection.map(maps.slice(mapFrom));
   }
   if (!selection) throw new Error("Missing history selection");
-  return {
-    tr,
-    selection,
-    left: new branch.constructor(items.slice(0, end).append(before.reverse().concat(after)), branch.eventCount - 1),
-  };
+  const left = (more: Item[]) => new branch.constructor(items.slice(0, end).append(more), branch.eventCount - 1);
+  before.reverse();
+  if (stays) return { tr: state.tr, selection: state.selection.getBookmark(), left: left(before) };
+  return { tr, selection, left: left(before.concat(after)) };
 }
 
 /** Where a change stands: the end of its first one, as prosemirror-history has it. */
