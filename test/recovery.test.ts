@@ -108,7 +108,8 @@ function fixture<E extends Editor>(editor: (options: LiveOptions) => E) {
       if (route === "keep") {
         assert.equal(body.version, undefined, "a previous session has no position in the new log");
         await host.delay;
-        if (host.fail) return ok({ kept: false });
+        // nor of one it no longer has
+        if (host.fail || body.session !== host.session) return ok({ kept: false });
         versions.push(String(body.text));
         return ok({ kept: true });
       }
@@ -465,6 +466,7 @@ for (const [name, text] of Object.entries(replaced)) {
     client.again();
     await tick();
     assert.equal(client.text, draft, "shown while the version is on its way");
+    assert.equal(client.status().head, "not saved");
     answer();
     await tick();
     assert.equal(client.text, draft, "shown while no version can be made");
