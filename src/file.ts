@@ -41,6 +41,8 @@ export type FileFormat<S, O> = {
   verify?(state: S, stored: S): boolean;
   /** What turns `from` into `to`, when the file changed outside; nothing: everybody starts again. */
   change?(from: S, to: S): O | undefined;
+  /** What has to go from `state` before the file can hold it as it is. */
+  tidy?(state: S): O | undefined;
 };
 
 type Fields = Record<string, unknown>;
@@ -94,6 +96,11 @@ const textFile: FileFormat<FileText, CodeChange> = {
     state.editor.doc.eq(stored.editor.doc) &&
     fileText.write(stored) === fileText.write(state),
   change: between,
+  // A byte order mark has no meaning inside a file. When it comes first, it would be read as the file's own.
+  tidy({ bom, editor: { doc } }) {
+    const marks = bom ? 0 : (/^\ufeff*/.exec(doc.line(1).text)?.[0].length ?? 0);
+    return marks ? ChangeSet.of({ from: 0, to: marks }, doc.length) : undefined;
+  },
 };
 
 /** The live copy of one file: of its text, or of the document `format` reads in it. */
@@ -128,25 +135,36 @@ export function liveFile<S = FileText, O = CodeChange>(o: LiveFileOptions & { fo
   // A recovery copy is never a successful save.
   const keep = (text: string) => o.keep(format.serialize(adapter.read(text)));
 
-  // A change from outside (another app's save, a run, the host's editor) is a change like anybody's: it goes to
-  // everyone as a step, and what they are typing stays.
-  function fold(next: string) {
-    const op = written === order.version ? format.change?.(state, format.read(next)) : undefined;
-    if (op === undefined) return false;
-    const steps = [adapter.encode(op)],
-      applied = adapter.apply(state, op, "peer");
-    if (format.serialize(applied) !== next) return false; // more than lines changed (a byte order mark)
+  /** A change by none of the pages goes to everyone as a step. */
+  function step(op: O, applied = adapter.apply(state, op, "peer")) {
+    const steps = [adapter.encode(op)];
     const result = order.submit(disk, { ...order.position, steps }, () => {
       state = applied;
       return true;
     });
     if (result.kind !== "accepted") return false;
     o.emit({ type: "live-steps", ...head(), from: result.from, steps });
+    return true;
+  }
+
+  // A change from outside (another app's save, a run, the host's editor) is a change like anybody's: what people are
+  // typing stays.
+  function fold(next: string) {
+    const op = written === order.version ? format.change?.(state, format.read(next)) : undefined;
+    if (op === undefined) return false;
+    const applied = adapter.apply(state, op, "peer");
+    if (format.serialize(applied) !== next) return false; // more than lines changed (a byte order mark)
+    if (!step(op, applied)) return false;
     raw = next;
     written = order.version;
     sequence++;
     o.emit({ type: "live-saved", ...head() });
     return true;
+  }
+
+  function tidy() {
+    const op = format.tidy?.(state);
+    if (op !== undefined) step(op);
   }
 
   /** Whether `next` is without a line that was typed here: a program saving what it had read before it was. */
@@ -234,6 +252,7 @@ export function liveFile<S = FileText, O = CodeChange>(o: LiveFileOptions & { fo
     switch (result.kind) {
       case "accepted":
         o.emit({ type: "live-steps", ...head(), from: result.from, steps: b.steps }, scope.window);
+        tidy();
         persist();
         return reply(200, { ...order.position, version: result.version });
       case "duplicate":
