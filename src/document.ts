@@ -154,7 +154,7 @@ export class DocumentSession<S, O> extends Session<Model<S, O>> {
     if (previous !== this.state) for (const f of this.watched) f(this.text);
     this.after();
   }
-  private confirmed(count: number) {
+  protected confirmed(count: number) {
     return applyBatch(
       this.adapter,
       this.model.base,

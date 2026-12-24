@@ -6,11 +6,11 @@ import type { CodeChange } from "./code.js";
 import { type Batch, matchesPosition, OrderedSession, type Scope } from "./core.js";
 import { common, diff } from "./diff.js";
 import type { Adapter } from "./document.js";
+import { LIMIT, unfit } from "./fit.js";
 import { type Break, type FileText, fileText } from "./text.js";
 import { type Answer, type LiveRoute, STEPS } from "./transport.js";
 
-/** The largest file, in bytes: what every change is held to. */
-export const LIMIT = 8 << 20;
+export { LIMIT, unfit };
 
 export type LiveFileOptions = {
   /** The shared folder, as every scope of this file names it. */
@@ -44,14 +44,6 @@ export type FileFormat<S, O> = {
   /** What has to go from `state` before the file can hold it as it is. */
   tidy?(state: S): O | undefined;
 };
-
-/** Why a file can't hold `text` as it is, to go on with after "can't be saved in this file:"; nothing when it can. */
-export function unfit(text: string) {
-  // NUL, or half a surrogate pair
-  if (text.includes("\0") || Buffer.from(text).toString() !== text)
-    return "it has a character that a text file can't hold";
-  if (Buffer.byteLength(text) > LIMIT) return `it would be larger than ${LIMIT >> 20} MB`;
-}
 
 type Fields = Record<string, unknown>;
 const reply = (status: number, body: Fields = {}): Answer => ({ status, body });

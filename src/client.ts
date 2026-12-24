@@ -17,9 +17,22 @@ import {
 import { EditorView, type ViewUpdate } from "@codemirror/view";
 import { type CodeChange, follow, type Step } from "./code.js";
 import { DocumentSession } from "./document.js";
+import { bytes, LIMIT, UNFIT, unfit } from "./fit.js";
 import { type Break, type FileText, fileText, formatted, mapBreak, whole } from "./text.js";
 import type { Ask, LiveOptions, Session } from "./transport.js";
 import { SessionSocket } from "./websocket.js";
+
+const sizes = new WeakMap<Text, number>();
+/** The bytes of a text, each line break one. A change leaves most parts of a text as they are: those aren't counted
+ *  again. */
+function size(text: Text): number {
+  let sum = sizes.get(text);
+  if (sum === undefined) {
+    sum = text.children?.reduce((n, part) => n + size(part) + 1, -1) ?? bytes(text.toString());
+    sizes.set(text, sum);
+  }
+  return sum;
+}
 
 /** Changes of the view that its undo history can't be moved over: it begins again with them. */
 const afresh = new WeakSet<ChangeSet>();
@@ -54,6 +67,17 @@ export class FileTextSession extends DocumentSession<FileText, CodeChange> {
   /** The length of the text the host has. */
   get confirmedLength() {
     return this.live.base.editor.doc.length;
+  }
+  /** The whole text is read only when what was typed, or the size, makes it possible. */
+  protected unfitting(count: number) {
+    const { unconfirmed } = this.live,
+      { editor, bom, endings } = count < unconfirmed.length ? this.confirmed(count) : this.state;
+    let possible = size(editor.doc) + (bom ? 3 : 0) + endings.filter((end) => end === "\r\n").length > LIMIT;
+    for (const change of this.pendingChanges.slice(0, count))
+      change.iterChanges((_a, _b, _c, _d, insert) => {
+        possible ||= insert.toString().search(UNFIT) >= 0;
+      });
+    return possible ? unfit(this.prefix(count)) : undefined;
   }
   /** The view goes on as if somebody else had taken the changes given up back. What was typed after them stays, but not
    *  where it took out something of theirs: that may be their undo, which would put the text they had replaced in twice. */
@@ -332,7 +356,7 @@ export function connect<S extends Session<unknown> = FileTextSession>(options: C
     onEvent: (e) => session.event(e),
     recover: () => session.again(),
   });
-  const own: LiveOptions = { path, window: id, ask: socket.ask, connected: online, text: "" };
+  const own: LiveOptions = { path, window: id, ask: socket.ask, connected: online, text: "", unkept: remember };
   const session = (options.open?.(own, remember) ?? new FileTextSession(own)) as S;
   function listen() {
     stream.onmessage = (message: MessageEvent) => {
