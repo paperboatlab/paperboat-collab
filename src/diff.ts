@@ -63,3 +63,16 @@ export function diff<T>(a: readonly T[], b: readonly T[], same: (x: T, y: T) => 
   }
   return out;
 }
+
+/** How much two texts have in common at their start and at their end, in whole characters: two emoji can share a half. */
+export function common(a: string, b: string) {
+  const most = Math.min(a.length, b.length),
+    half = (at: number) => a.charCodeAt(at) & 0xfc00;
+  let head = 0,
+    tail = 0;
+  while (head < most && a[head] === b[head]) head++;
+  if (half(head - 1) === 0xd800) head--;
+  while (tail < most - head && a.at(-1 - tail) === b.at(-1 - tail)) tail++;
+  if (half(a.length - tail) === 0xdc00) tail--;
+  return { head, tail };
+}

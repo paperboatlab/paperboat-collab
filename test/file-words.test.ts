@@ -126,6 +126,13 @@ class Writer {
   replace(text: string) {
     this.apply(this.state.update(this.state.replaceSelection(text)));
   }
+  /** 😀 becomes 😁 as an input method does it: by its second half, the only one that differs. */
+  smile() {
+    const from = this.state.doc.toString().indexOf("😀") + 1;
+    this.apply(
+      this.state.update({ changes: { from, to: from + 1, insert: "\ude01" }, userEvent: "input.type.compose" }),
+    );
+  }
   read() {
     this.page.read();
   }
@@ -271,6 +278,39 @@ test("typing over a selection goes on in one piece", () => {
   ada.type("en");
   ada.send();
   assert.equal(host.text, "one tenBob\nend\n");
+});
+
+for (const own of [false, true])
+  test(`an emoji changed by its second half leaves none when somebody takes it out${own ? ", in an editor that sends its changes itself" : ""}`, () => {
+    const host = new Host("one 😀 two\nend\n"),
+      ada = new Writer(host, 6, own),
+      bob = new Writer(host, 0);
+    bob.select(4, 6);
+    bob.replace("");
+    bob.send();
+    ada.smile();
+    ada.send();
+    bob.read();
+    // two people change one emoji: what Ada put in its place is there, whole
+    assert.deepEqual([host.text, ada.text, bob.text], Array(3).fill("one 😁 two\nend\n"));
+  });
+
+test("an undo brings back a whole emoji where somebody took out what was put in its place", () => {
+  const host = new Host("one 😀 two\nend\n"),
+    ada = new Writer(host, 6),
+    bob = new Writer(host, 0);
+  ada.smile();
+  assert.equal(ada.last?.isUserEvent("input.type.compose"), true);
+  ada.send();
+  bob.read();
+  bob.select(4, 6);
+  bob.replace("");
+  bob.send();
+  ada.read();
+  ada.undo();
+  ada.send();
+  bob.read();
+  assert.deepEqual([host.text, ada.text, bob.text], Array(3).fill("one 😀 two\nend\n"));
 });
 
 for (const back of [false, true])

@@ -4,7 +4,7 @@
 import { ChangeSet } from "@codemirror/state";
 import type { CodeChange } from "./code.js";
 import { type Batch, matchesPosition, OrderedSession, type Scope } from "./core.js";
-import { diff } from "./diff.js";
+import { common, diff } from "./diff.js";
 import type { Adapter } from "./document.js";
 import { type Break, type FileText, fileText } from "./text.js";
 import { type Answer, type LiveRoute, STEPS } from "./transport.js";
@@ -68,10 +68,7 @@ function between(from: FileText, to: FileText) {
       b = at(hunk.to),
       was = old.sliceString(a, b),
       now = hunk.with.map((l) => l.replace(/\r\n?|\n$/, "\n")).join("");
-    let head = 0,
-      tail = 0;
-    while (head < was.length && head < now.length && was[head] === now[head]) head++;
-    while (tail < was.length - head && tail < now.length - head && was.at(-1 - tail) === now.at(-1 - tail)) tail++;
+    const { head, tail } = common(was, now);
     if (head < was.length - tail || head < now.length - tail)
       changes.push({ from: a + head, to: b - tail, insert: now.slice(head, now.length - tail) });
     // the line breaks of what came, at their places in the new text

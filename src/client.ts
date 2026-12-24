@@ -2,6 +2,7 @@
 // the stream and socket that carry them.
 import { invertedEffects, isolateHistory } from "@codemirror/commands";
 import {
+  type AnnotationType,
   type ChangeDesc,
   ChangeSet,
   EditorSelection,
@@ -14,7 +15,7 @@ import {
 import { EditorView, type ViewUpdate } from "@codemirror/view";
 import { type CodeChange, follow, type Step } from "./code.js";
 import { DocumentSession } from "./document.js";
-import { type Break, type FileText, fileText, formatted, mapBreak } from "./text.js";
+import { type Break, type FileText, fileText, formatted, mapBreak, whole } from "./text.js";
 import type { Ask, LiveOptions, Session } from "./transport.js";
 import { SessionSocket } from "./websocket.js";
 
@@ -29,6 +30,17 @@ export class FileTextSession extends DocumentSession<FileText, CodeChange> {
   protected look() {
     const view = this.view?.() as (EditorView & { observer: { forceFlush(): void } }) | null | undefined;
     view?.observer.forceFlush();
+  }
+  editBatch(changes: readonly CodeChange[]) {
+    let { doc } = this.state.editor;
+    super.editBatch(
+      changes.map((op) => {
+        const change = op instanceof Transaction ? op.changes : op,
+          next = whole(change, doc);
+        doc = change.apply(doc);
+        return next === change ? op : next;
+      }),
+    );
   }
   /** The changes typed here that the host hasn't taken yet. */
   get pendingChanges() {
@@ -109,6 +121,19 @@ function apart(change: ChangeSet, { doc, selection }: EditorState) {
  *  bring back. Changes marked remote are the others' and are neither sent nor undone. */
 export function fileTextHistory(session: FileTextSession): Extension {
   return [
+    // The editor's history holds whole characters, too: an undo would bring half of one back where another took it out.
+    EditorState.transactionFilter.of((tr) => {
+      if (!tr.docChanged || tr.annotation(Transaction.remote)) return tr;
+      const changes = whole(tr.changes, tr.startState.doc);
+      if (changes === tr.changes) return tr;
+      const { selection, effects, scrollIntoView } = tr;
+      const kept = <T>(type: AnnotationType<T>) => {
+        const value = tr.annotation(type);
+        return value === undefined ? [] : [type.of(value)];
+      };
+      const annotations = [...kept(Transaction.userEvent), ...kept(Transaction.addToHistory), ...kept(isolateHistory)];
+      return { changes, selection, effects, scrollIntoView, annotations };
+    }),
     // An inverse carrying deleted line ends stays apart from typing groups, so its mapping always starts at the same
     // history boundary.
     EditorState.transactionExtender.of((tr) => {

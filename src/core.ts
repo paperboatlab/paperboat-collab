@@ -148,4 +148,4 @@ export class OrderedSession<T> {
     return { kind: "accepted", from: version + 1, version: this.version };
   }
 }
-export { diff, type Hunk } from "./diff.js";
+export { common, diff, type Hunk } from "./diff.js";
