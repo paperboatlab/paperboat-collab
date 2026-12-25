@@ -2,21 +2,22 @@
 import { type Node, Slice } from "prosemirror-model";
 import { TextSelection } from "prosemirror-state";
 import { ReplaceStep } from "prosemirror-transform";
-import { redo, undo } from "@paperboatlab/collab/rich-text";
+import { moveMeta, redo, undo } from "@paperboatlab/collab/rich-text";
 import { note, random, schema, Server, text, Writer } from "./writers.ts";
 
 /** What the first (`ada`) or the second person (`bob`) does; the numbers say where, and how much. */
 export type Act = ["ada" | "bob", keyof typeof acts, number?, number?, number?];
 
 /**
- * What a round is like. `adds`: Bob only puts something in, and then all of it is judged. `quoted`: the same, with two
- * lines of the note in a quote, where a change can stay, as a whole: one that made one line of two, which Bob has split
- * again. `edits`: Bob also cuts, drags, makes bold, undoes and redoes; a change of Ada's can stay then, when he has
- * taken out what stood around it, and what both have moved has no one right place. Of the last two only this is judged:
- * both windows have one note, and nothing takes away what isn't Ada's (in `edits`: what is Bob's), until her window has
- * been told that a part of a drag or a move of hers found no place.
+ * What a round is like. `adds`: Bob only puts something in, and then all of it is judged. `moves`: the same, and Ada
+ * only puts in, drags and moves: before any Ctrl Z, too, every letter is then in the note, once. `quoted`: as `adds`,
+ * with two lines of the note in a quote, where a change can stay, as a whole: one that made one line of two, which Bob
+ * has split again. `edits`: Bob also cuts, drags, makes bold, undoes and redoes; a change of Ada's can stay then, when
+ * he has taken out what stood around it, and what both have moved has no one right place. Of the last two only this is
+ * judged: both windows have one note, and nothing takes away what isn't Ada's (in `edits`: what is Bob's), until her
+ * window has been told that a part of a drag or a move of hers found no place.
  */
-export type Kind = "adds" | "quoted" | "edits";
+export type Kind = "adds" | "moves" | "quoted" | "edits";
 
 /** Every letter of a round is another one, so that it can be told where it went and whose it is. */
 export class Round {
@@ -30,10 +31,13 @@ export class Round {
   readonly strict: boolean;
   /** The letters that Bob took out himself, or put somewhere else: what becomes of them isn't told by Ada's Ctrl Z. */
   readonly his = new Set<string>();
+  /** Whether a drag of Ada's was recorded as more than a cut and a put of the same: what Bob types in it meanwhile
+   *  can't go along then, and a window is told. */
+  odd = false;
   /** Every letter that the server has had: what was never there isn't missed. */
   readonly had: Set<string>;
 
-  constructor(kind: Kind, strict = kind === "adds") {
+  constructor(kind: Kind, strict = kind === "adds" || kind === "moves") {
     this.kind = kind;
     this.strict = strict;
     const line = () => Array.from({ length: 3 }, () => this.word("note", 3)).join(" "),
@@ -62,10 +66,16 @@ export class Round {
     if (who === "ada" && what === "send") this.act(["ada", "read"]);
     const was = this.letters(ada.state.doc),
       { length } = bob.live.unconfirmed,
-      told = ada.lost;
+      told = ada.lost,
+      queued = ada.live.unconfirmed.length;
     let { doc } = this.server;
     const sent = this.server.log.length;
     acts[what](this, who, n[0] ?? 0, n[1] ?? 0, n[2] ?? 0);
+    if (who === "ada" && what === "drag") {
+      const [cut, put] = ada.live.unconfirmed.slice(queued);
+      if (put?.step instanceof ReplaceStep && cut.inverted instanceof ReplaceStep)
+        this.odd ||= put.step.from !== put.step.to || !put.step.slice.eq(cut.inverted.slice);
+    }
     if (what === "send")
       for (const step of this.server.log.slice(sent)) {
         const next = step.apply(doc).doc ?? doc,
@@ -122,7 +132,7 @@ const acts = {
       words = Array.from({ length: 1 + (lines % 3) }, () => `${round.word(who, 2)} ${round.word(who, 2)}`);
     writer.apply(
       writer.state.tr.setSelection(
-        over % 3 && (who === "ada" || round.kind === "edits")
+        over % 3 && (who === "ada" ? round.kind !== "moves" : round.kind === "edits")
           ? range(doc, at, over)
           : TextSelection.create(doc, place(doc, at)),
       ),
@@ -140,7 +150,7 @@ const acts = {
     tr.deleteSelection();
     const there = tr.mapping.map(at);
     tr.replaceRange(there, there, slice);
-    writer.apply(tr);
+    writer.apply(tr.setMeta("uiEvent", "drop"));
   },
   /** A whole block goes to another place, as by its handle. */
   move(round: Round, who: "ada" | "bob", which: number, to: number) {
@@ -158,7 +168,7 @@ const acts = {
     if (!node || (at >= from && at <= from + node.nodeSize)) return;
     const { tr } = state;
     tr.delete(from, from + node.nodeSize);
-    apply(tr.insert(tr.mapping.map(at), node));
+    apply(tr.insert(tr.mapping.map(at), node).setMeta(moveMeta, true));
   },
   bold(round: Round, who: "ada" | "bob", from: number, length: number) {
     const writer = round.people[who],
@@ -203,6 +213,13 @@ export function wrong(all: readonly Act[], kind: Kind, strict?: boolean): string
     };
   try {
     for (const act of [...all, ["bob", "send"], ["ada", "send"]] as Act[]) round.act(act);
+    if (kind === "moves") {
+      const letters = round.letters(round.server.doc),
+        gone = [...round.owner.keys()].filter((c) => !letters.includes(c));
+      const told = ada.lost + round.people.bob.lost;
+      if (gone.length && !(round.odd && told)) return `gone before Ctrl Z: ${gone.join("")}`;
+      if (new Set(letters).size !== letters.length) return "a letter stands there twice before Ctrl Z";
+    }
     for (const when of ["", "again "]) {
       if (when) each("redo");
       each("undo");
@@ -225,7 +242,7 @@ function amiss(round: Round): string | undefined {
     due = (c: string) => owner.get(c) !== "ada" && had.has(c) && !his.has(c),
     gone = [...owner.keys()].filter((c) => due(c) && !there.has(c));
   if (!ada.state.doc.eq(doc) || !bob.state.doc.eq(doc)) return "a window has another note";
-  if (round.kind !== "adds") return;
+  if (round.kind !== "adds" && round.kind !== "moves") return;
   if (gone.length) return `gone: ${gone.join("")}`;
   if (left.length) return `left of Ada's: ${left.join("")}`;
   if (there.size !== letters.length) return "a letter stands there twice";
@@ -250,13 +267,16 @@ const often: [keyof typeof acts, number][] = [
   ["read", 3],
   ["send", 4],
 ];
-const adds = new Set<string>(["type", "goOn", "enter", "paste", "rest", "read", "send"]);
+const adds = new Set<string>(["type", "goOn", "enter", "paste", "rest", "read", "send"]),
+  moves = new Set<string>([...adds, "drag", "move"]);
 export function made(seed: number, kind: Kind): Act[] {
   const rnd = random(seed),
     any = (n: number) => Math.floor(rnd() * n);
   return Array.from({ length: 5 + any(30) }, (): Act => {
     const who = rnd() < 0.6 ? "ada" : "bob",
-      can = often.filter(([what]) => who === "ada" || kind === "edits" || adds.has(what));
+      can = often.filter(([what]) =>
+        who === "ada" ? kind !== "moves" || moves.has(what) : kind === "edits" || adds.has(what),
+      );
     const each = can.flatMap(([what, times]) => Array.from({ length: times }, () => what));
     return [who, each[any(each.length)], any(60), any(60), any(60)];
   });
