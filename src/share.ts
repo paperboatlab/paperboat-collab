@@ -191,7 +191,10 @@ export type Door = {
     request(req: IncomingMessage, res: ServerResponse): void;
     upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void;
   }): void;
-  /** Nobody finds it any more. Who came through it already stays until the share lets them go: it writes first. */
+  /** The share is about to end: no app finds it any more, and no other share gets the folder yet. Who came through it
+   *  already stays until the share lets them go: it writes first. */
+  end(): void;
+  /** The folder is free. */
   close(): void;
 };
 
@@ -258,6 +261,9 @@ export async function openDoor(o: { runtimeDir: string; hub: string; root: strin
     open(then) {
       to = then;
       hello.live = then.live;
+    },
+    end() {
+      hello.live = undefined;
     },
     close() {
       fs.rmSync(socket, { force: true });

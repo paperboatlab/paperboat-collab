@@ -114,7 +114,8 @@ test("a stream comes event by event, and ends on both sides when the page goes",
 });
 
 test("a WebSocket goes on both ways; one the share refuses is refused", async (t) => {
-  const { url, door, sockets } = await both(t, folders(t));
+  const at = folders(t),
+    { url, door, sockets } = await both(t, at);
   const ws = new WebSocket(`${url.replace("http", "ws")}/api/live/socket?window=w1`);
   const words: string[] = [];
   ws.on("message", (some) => words.push(String(some)));
@@ -125,8 +126,10 @@ test("a WebSocket goes on both ways; one the share refuses is refused", async (t
   const no = new WebSocket(`${url.replace("http", "ws")}/refused`);
   const [e] = await once(no, "error");
   assert.match(String(e), /403/);
-  // a share that ends can't be found any more, and still hears who it has until it lets them go
-  door.close();
+  // a share that ends can't be found any more, and has its folder and who came until it lets them go
+  door.end();
+  assert.equal(await findShare(at.runtimeDir, at.root), undefined);
+  await assert.rejects(openDoor({ ...at, hub: "h" }), SharedAlready);
   ws.send("last");
   while (words.length < 3) await once(ws, "message");
   assert.equal(words[2], "heard last");
