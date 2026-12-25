@@ -7,16 +7,19 @@ import {
   Mapping,
   ReplaceAroundStep,
   ReplaceStep,
+  replaceStep,
   Step,
   type StepMap,
   Transform,
 } from "prosemirror-transform";
 import type { EditorProps, EditorView } from "prosemirror-view";
 import { around, type Branch, type Item, historyOf, ownHistory, puts, sameMap } from "./history.js";
+import { isMoved, markMoved, moveMeta, stepJSON } from "./moved.js";
 import { towards } from "./towards.js";
 import { mapRange, type Range } from "./presence.js";
 import { Session, snapshotWritten, type LiveOptions, type Theirs } from "./transport.js";
 export type { Theirs } from "./transport.js";
+export { moveMeta } from "./moved.js";
 export { towards } from "./towards.js";
 export * from "./history.js";
 
@@ -27,11 +30,12 @@ export type Unconfirmed = { step: Step; inverted: Step; first?: boolean; undo?: 
 
 /** Map a peer's range in the same coordinate system as the transaction. What came in the place of selected words isn't
  *  selected. */
-export function mapSelection(selection: Range, mapping: Mapping) {
+export function mapSelection(selection: Range, mapping: Mapping & { held?: boolean; straight?: Mapping }) {
   return mapRange(selection, (pos, bias) => {
     const to = mapping.mapResult(pos, bias),
-      gone = selection.anchor !== selection.head && (bias > 0 ? to.deletedAfter : to.deletedBefore);
-    return gone ? mapping.map(pos + bias, bias) : to.pos;
+      // an end held at the old place stays there: the place next to it can be in what has moved
+      gone = !mapping.held && selection.anchor !== selection.head && (bias > 0 ? to.deletedAfter : to.deletedBefore);
+    return gone ? (mapping.straight ?? mapping).map(pos + bias, bias) : to.pos;
   });
 }
 
@@ -227,29 +231,100 @@ const carries = (take: Step, insert: Step, taken: Slice) =>
 
 /** What a move takes out of one place and puts in at another: the map that takes it out, mirrored with the next one,
  *  which puts it in, and where it stood before. `inline`: it was a piece of a line, or of lines, not whole blocks. */
-type Moved = { at: number; from: number; to: number; inline: boolean };
+type Moved = { at: number; from: number; to: number; inline: boolean; own?: boolean };
+/** Where a step that went on again was made: the maps from `start` on lead from `pos` to it. */
+type Origin = { start: number; pos: number } | undefined;
 
 /** The maps from `start` on, for the place or range of `step` (of a selection, too). A range that crosses an end of
  *  what has moved keeps to the old place: with one end alone in the new one, it would take in all that stands between.
- *  So does a place between two blocks, beside blocks that have moved. */
+ *  Also where that end stands in what was typed here in the moved piece, which has gone along. So does a place between
+ *  two blocks, beside blocks that have moved. */
 function mappingSince(
   maps: readonly StepMap[],
   mirrors: number[],
   moves: Moved[],
+  origins: Origin[],
+  through: ReadonlySet<number>,
   start: number,
   step: object,
-): Mapping {
+): Mapping & { held?: boolean; straight?: Mapping } {
   const { pos, from = pos ?? 0, to = pos === undefined ? from : pos + 1 } = step as Partial<Record<string, number>>;
-  let pairs = mirrors;
+  let pairs = mirrors,
+    held = false;
   for (const m of moves) {
     if (m.at < start) continue;
     const before = new Mapping(maps, pairs, start, m.at),
       found = (p: number, side: number) => (p > m.from && p < m.to) || p === (side > 0 ? m.from : m.to),
       a = before.map(from, 1),
-      crosses = from < to ? found(a, 1) !== found(before.map(to, -1), -1) : !m.inline && (a === m.from || a === m.to);
-    if (crosses) pairs = pairs.filter((_, i) => pairs[i - (i % 2)] !== m.at || pairs[i - (i % 2) + 1] !== m.at + 1);
+      // where the moved piece stands before the map at `end`
+      piece = (end: number): [number, number] => {
+        let lo = 0,
+          hi = 0;
+        maps[m.at + 1].forEach((_, __, from, to) => {
+          lo = from;
+          hi = to;
+        });
+        for (let i = m.at + 2; i < end; i++) {
+          // what is put in at an edge of the piece is part of it if it stood there before the move
+          const of = origins[i],
+            p = of && of.start <= m.at ? new Mapping(maps, pairs, of.start, m.at).map(of.pos, 1) : -1,
+            along = p >= m.from && p <= m.to;
+          lo = maps[i].map(lo, along ? -1 : 1);
+          hi = maps[i].map(hi, along ? 1 : -1);
+        }
+        return [lo, hi];
+      },
+      within = (p: number, end: number) => {
+        const [lo, hi] = piece(end);
+        return m.inline ? p >= lo && p <= hi : p > lo && p < hi;
+      };
+    let crosses = from < to ? found(a, 1) !== found(before.map(to, -1), -1) : !m.inline && (a === m.from || a === m.to);
+    // For another person's move, the ends as they stand after it all tell more: moves made here can part them before it.
+    if (from < to && !m.own) {
+      // Whether each end has gone along, where it stands after it all: a start stands before what it went with, an
+      // end behind it. One alone crosses. Neither, if the move parted them: what had gone along has been taken out.
+      const all = new Mapping(maps, pairs, start),
+        [lo, hi] = piece(maps.length),
+        one = all.map(from, 1),
+        other = all.map(to, -1),
+        first = one >= lo && one < hi,
+        last = other > lo && other <= hi;
+      crosses = first !== last || (!first && crosses);
+    }
+    if (!crosses) continue;
+    held ||= from < to;
+    // neither the move itself takes an end along, nor what was typed here and went into the piece
+    pairs = pairs.filter((_, i) => {
+      const [first, then] = pairs.slice(i - (i % 2));
+      if (first === m.at && then === m.at + 1) return false;
+      if (first >= m.at || then <= m.at + 1) return true;
+      let into = false;
+      maps[then].forEach((at) => {
+        into ||= within(at, then);
+      });
+      return !into;
+    });
   }
-  return new Mapping(maps, pairs, start, maps.length);
+  // By way of the old place of a move made here, an end that is moved off it can come out where that move began, far
+  // from the other one. So there is a mapping without those ways (`through`) too.
+  const straight = through.size
+    ? new Mapping(
+        maps,
+        pairs.filter((_, i) => !through.has(pairs[i - (i % 2)])),
+        start,
+        maps.length,
+      )
+    : undefined;
+  let mapping = new Mapping(maps, pairs, start, maps.length);
+  if (held && straight) {
+    // of an end that is held, the narrower range is the one
+    const width = (by: Mapping) => {
+      const size = by.map(to, -1) - by.map(from, 1);
+      return size < 0 ? Infinity : size;
+    };
+    if (width(straight) < width(mapping)) mapping = straight;
+  }
+  return Object.assign(mapping, { held, straight });
 }
 
 /**
@@ -277,27 +352,36 @@ function again(
     // would be slow with a copy for each step.
     mirrors: number[] = [],
     moves: Moved[] = [],
+    origins: Origin[] = [],
+    // the maps whose pair only says where a place in a move made here was before it
+    through = new Set<number>(),
     // the map at `at` takes out what the next one puts in
-    move = (at: number) => {
+    move = (at: number, own?: boolean) => {
       const { from, to } = tr.steps[at] as ReplaceStep;
       mirrors.unshift(at, at + 1);
-      moves.push({ at, from, to, inline: tr.docs[at].resolve(from).parent.inlineContent });
+      moves.push({ at, from, to, inline: tr.docs[at].resolve(from).parent.inlineContent, own });
     },
-    since = (start: number, step: object) => mappingSince(maps, mirrors, moves, start, step);
+    since = (start: number, step: object) => mappingSince(maps, mirrors, moves, origins, through, start, step),
+    madeAt = (at: number, start: number, step: Step) => {
+      origins[at] = { start, pos: (step as Partial<ReplaceStep>).from ?? -1 };
+    };
   let lost = false,
     first = false; // the next step that goes on is the first of its change
-  const goOn = (step: Unconfirmed) => {
+  // `of`: the step this is again; a moved one stays so
+  const goOn = (step: Unconfirmed, of?: Step) => {
+    if (of && isMoved(of)) markMoved(step.step);
     rebased.push({ ...step, first });
     first = false;
   };
   const wentOn = (from: number, k: number) => {
     for (let i = from; i < tr.steps.length; i++)
-      goOn({ step: tr.steps[i], inverted: tr.steps[i].invert(tr.docs[i]), undo: mine[k].undo });
+      goOn({ step: tr.steps[i], inverted: tr.steps[i].invert(tr.docs[i]), undo: mine[k].undo }, mine[k].step);
   };
   // the others' moves: what was typed here in what they moved goes where that went
   for (let i = n; i + 1 < tr.steps.length; i++) {
-    const take = tr.steps[i];
-    if (take instanceof ReplaceStep && carries(take, tr.steps[i + 1], tr.docs[i].slice(take.from, take.to))) move(i);
+    const [take, insert] = tr.steps.slice(i);
+    if (!isMoved(take) || !isMoved(insert) || !(take instanceof ReplaceStep)) continue;
+    if (carries(take, insert, tr.docs[i].slice(take.from, take.to))) move(i);
   }
   // Once another person's change is in what a move takes, the copy has its places elsewhere than the one that was
   // typed here: a place in that one is then found through the old place, by the two maps of a move as a pair. So of an
@@ -310,10 +394,13 @@ function again(
       met &&
       insert &&
       !more &&
+      isMoved(take) &&
       take instanceof ReplaceStep &&
       carries(take, insert, tr.docs[begun].slice(take.from, take.to))
-    )
+    ) {
+      through.add(begun);
       mirrors.unshift(begun, begun + 1);
+    }
   };
   /** A drag or a move goes on whole or not at all: with a part of it, its words would stand twice, or nowhere. The
    *  steps that `change`, from step `k` of `mine` on, goes on as, or null. `plain`: it takes along what stands in the old
@@ -325,7 +412,7 @@ function again(
     let taken = Slice.empty,
       changed = false;
     for (const [i, { step: original, inverted, goesOn }] of change.entries()) {
-      const mapping = mappingSince(done, pairs, moves, n - k - i, original),
+      const mapping = mappingSince(done, pairs, moves, origins, through, n - k - i, original),
         inserts = original instanceof ReplaceStep && original.from === original.to;
       let step = late(original, mapping, inserts && keeps(original, mapping, trial.doc, goesOn));
       if (step && plain && i) step = new ReplaceStep((step as ReplaceStep).from, (step as ReplaceStep).from, taken);
@@ -352,19 +439,25 @@ function again(
     if (!k || mine[k].first) while (end < n && !mine[end].first) end++;
     const change = end > k + 1 ? mine.slice(k, end) : [];
     const [take, insert] = change,
+      // only what the window said it moved is read as a move
+      moved = !!change.length && change.every((c) => isMoved(c.step)),
       // a move of blocks, empty ones too, or of a piece of text
       plain =
-        change.length === 2 && !take.undo && carries(take.step, insert.step, (take.inverted as ReplaceStep).slice);
+        moved &&
+        change.length === 2 &&
+        !take.undo &&
+        carries(take.step, insert.step, (take.inverted as ReplaceStep).slice);
     if (!k || mine[k].first) {
       paired();
       begun = tr.steps.length;
     }
-    if (change.length && (plain || isMove(change))) {
+    if (plain || (moved && isMove(change))) {
       const goes = wholly(k, change, plain);
       met ||= !!goes?.changed;
       // What was typed in the copy, later, goes back to the old place with it, and on from there to the new one: for a
       // move that doesn't go in, only that far.
-      if (plain && !goes) move(n - 2 - k);
+      if (plain && (!goes || met)) through.add(n - 2 - k);
+      if (plain && !goes) move(n - 2 - k, true);
       else if (plain && met) mirrors.unshift(n - 2 - k, n - 1 - k);
       first ||= !!take.first;
       for (const [i, { step, undo, goesOn }] of change.entries()) {
@@ -376,9 +469,10 @@ function again(
         }
         const next = goes.steps[i];
         tr.step(next);
+        madeAt(from, n - k - i, change[i].step);
         went.push({ from, to: from + 1, mirror: from });
         mirrors.push(n - 1 - k - i, from);
-        goOn({ step: next, inverted: next.invert(tr.docs[from]), undo, goesOn });
+        goOn({ step: next, inverted: next.invert(tr.docs[from]), undo, goesOn }, change[i].step);
       }
       k = end - 1;
       continue;
@@ -455,6 +549,7 @@ function again(
           lost = true;
           continue;
         }
+        madeAt(from, n - k, original);
         goOn({ step: apart, inverted: apart.invert(tr.docs[from]), goesOn });
         on.space = from;
         on.to = tr.steps.length;
@@ -463,14 +558,18 @@ function again(
       }
     }
     step ??= late(original, mapping, stays);
+    // a range held back at the old place can end between two lines now: it is fitted there
+    if (step instanceof ReplaceStep && mapping.held && !put(new Transform(tr.doc), step))
+      step = replaceStep(tr.doc, step.from, step.to, step.slice);
     if (!step || !put(tr, step)) {
       lost ||= puts(original);
       continue;
     }
     on.mirror = tr.steps.length - 1;
+    madeAt(on.mirror, n - k, original);
     on.to = tr.steps.length;
     mirrors.push(n - 1 - k, on.mirror);
-    goOn({ step, inverted: step.invert(tr.docs[on.mirror]), undo, goesOn });
+    goOn({ step, inverted: step.invert(tr.docs[on.mirror]), undo, goesOn }, original);
   }
   paired();
   // Follow the caret through each step that went out and back in, even if a different
@@ -624,7 +723,9 @@ function movedOn(
         items.push(new Of(maps[i], undefined, undefined, offset));
         continue;
       }
-      items.push(new Of(maps[i], tr.steps[i].invert(tr.docs[i]), selection, offset));
+      const back = tr.steps[i].invert(tr.docs[i]);
+      if (isMoved(old.step)) markMoved(back);
+      items.push(new Of(maps[i], back, selection, offset));
       if (selection) count++;
       selection = undefined;
     }
@@ -783,8 +884,25 @@ function resetHistory(state: EditorState, tr: Transaction, doc: Node, pending: U
     for (const u of pending) typed.step(u.step);
     const before = tr.selection.getBookmark().map(typed.mapping.invert());
     done = done.addTransform(typed, before, h.plugin.spec.config, true);
+    pending.forEach((u, i) => {
+      const { step } = done.items.get(done.items.length - pending.length + i);
+      if (step && isMoved(u.step)) markMoved(step);
+    });
   }
   tr.setMeta(h.key, { historyState: new h.hist.constructor(done, bare(h.hist.undone), null, 0, -1) });
+}
+
+/** The history keeps the steps that take `tr` back: of a moved step, a moved one, so that Ctrl Z moves it back. */
+function markHistory(tr: Transaction, state: EditorState) {
+  const h = historyOf(state);
+  if (!h || !tr.steps.some(isMoved) || tr.getMeta("addToHistory") === false) return;
+  const meta = tr.getMeta(h.key) as { redo: boolean } | undefined,
+    { items } = meta && !meta.redo ? h.hist.undone : h.hist.done;
+  for (let i = 1; i <= Math.min(items.length, tr.steps.length); i++) {
+    const item = items.get(items.length - i),
+      step = tr.steps[tr.steps.length - i];
+    if (item.step && isMoved(step) && sameMap(item.map, step.getMap())) markMoved(item.step);
+  }
 }
 
 /** The plugin a live note's state carries (one for each note's session). */
@@ -795,7 +913,7 @@ export function livePlugin(codec: RichTextOptions): Plugin<LiveState> {
     historyPreserveItems: true,
     state: {
       init: () => ({ epoch: 0, version: -1, unconfirmed: [], written: -1, closed: false, typing: false }),
-      apply(tr, live, old) {
+      apply(tr, live, old, state) {
         const meta = tr.getMeta(liveKey) as LiveMeta | undefined;
         if (meta) {
           if ("joined" in meta) return { ...live, ...meta.joined };
@@ -808,6 +926,8 @@ export function livePlugin(codec: RichTextOptions): Plugin<LiveState> {
           return live.closed === meta.closed ? live : { ...live, closed: meta.closed };
         }
         if (!tr.docChanged) return tr.selection.eq(old.selection) ? live : { ...live, typing: false };
+        if (tr.getMeta(moveMeta) || tr.getMeta("uiEvent") === "drop") tr.steps.forEach(markMoved);
+        markHistory(tr, state);
         const { goesOn, typing } = typed(tr, old, live.typing);
         return {
           ...live,
@@ -868,13 +988,17 @@ export class RichTextSession extends Session<Transaction> {
     return live;
   }
   protected encode(limit: number) {
-    return this.live.unconfirmed.slice(0, limit).map((u) => u.step.toJSON());
+    return this.live.unconfirmed.slice(0, limit).map((u) => stepJSON(u.step));
   }
   protected receive(steps: unknown[]) {
     try {
       return receive(
         this.state,
-        steps.map((s) => Step.fromJSON(this.state.schema, s)),
+        steps.map((json) => {
+          const step = Step.fromJSON(this.state.schema, json);
+          if ((json as { moved?: unknown }).moved) markMoved(step);
+          return step;
+        }),
       );
     } catch {
       return null;

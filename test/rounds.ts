@@ -2,7 +2,7 @@
 import { type Node, Slice } from "prosemirror-model";
 import { TextSelection } from "prosemirror-state";
 import { ReplaceStep } from "prosemirror-transform";
-import { redo, undo } from "@paperboatlab/collab/rich-text";
+import { moveMeta, redo, undo } from "@paperboatlab/collab/rich-text";
 import { note, random, schema, Server, text, Writer } from "./writers.ts";
 
 /** What the first (`ada`) or the second person (`bob`) does; the numbers say where, and how much. */
@@ -150,7 +150,7 @@ const acts = {
     tr.deleteSelection();
     const there = tr.mapping.map(at);
     tr.replaceRange(there, there, slice);
-    writer.apply(tr);
+    writer.apply(tr.setMeta("uiEvent", "drop"));
   },
   /** A whole block goes to another place, as by its handle. */
   move(round: Round, who: "ada" | "bob", which: number, to: number) {
@@ -168,7 +168,7 @@ const acts = {
     if (!node || (at >= from && at <= from + node.nodeSize)) return;
     const { tr } = state;
     tr.delete(from, from + node.nodeSize);
-    apply(tr.insert(tr.mapping.map(at), node));
+    apply(tr.insert(tr.mapping.map(at), node).setMeta(moveMeta, true));
   },
   bold(round: Round, who: "ada" | "bob", from: number, length: number) {
     const writer = round.people[who],

@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Node } from "prosemirror-model";
 import { TextSelection } from "prosemirror-state";
+import { moveMeta } from "@paperboatlab/collab/rich-text";
 import { note, schema, Server, text, Writer } from "./writers.ts";
 
 const two = (doc: Node) => {
@@ -24,14 +25,14 @@ const move = ({ state, apply }: Writer, which: number, to: number) => {
     start = (n: number) => doc.content.content.slice(0, n).reduce((at, block) => at + block.nodeSize, 0),
     { tr } = state;
   tr.delete(start(which), start(which + 1));
-  apply(tr.insert(tr.mapping.map(start(to)), doc.child(which)));
+  apply(tr.insert(tr.mapping.map(start(to)), doc.child(which)).setMeta(moveMeta, true));
 };
 /** What stands from `from` to `to` is dragged to `at`, as ProseMirror drops it. */
 const drag = ({ state, apply }: Writer, from: number, to: number, at: number) => {
   const slice = TextSelection.create(state.doc, from, to).content(),
     tr = state.tr.delete(from, to),
     there = tr.mapping.map(at);
-  apply(tr.replaceRange(there, there, slice));
+  apply(tr.replaceRange(there, there, slice).setMeta("uiEvent", "drop"));
 };
 /** Both send what they have, the one named `first` before the other, and both read. */
 const meet = ({ server, ada, bob }: ReturnType<typeof two>, first: "theirs" | "mine") => {
@@ -184,17 +185,17 @@ test("the caret goes with the line that it stands in", () => {
   assert.equal(text(bob.state.doc), "alpha\ngamma\nbetaZ two");
 });
 
-for (const [side, [a, i], [b, j], gap] of [
-  ["start", [0, 3], [1, 2], 3],
-  ["end", [1, 2], [2, 3], 0],
+for (const [side, [a, i], [b, j], gap, left] of [
+  ["start", [0, 3], [1, 2], 3, ["alp", "beta", "gamma"]],
+  ["end", [1, 2], [2, 3], 0, ["alpha", "beta", "ma"]],
 ] as const)
-  test(`a deletion across the ${side} of a line that has moved away takes no line between`, () => {
+  test(`a deletion across the ${side} of a line that has moved away takes only what was selected where it was`, () => {
     const writers = two(note("alpha", "beta", "gamma")),
       { ada, bob, server } = writers;
     bob.apply(bob.state.tr.delete(place(bob.state.doc, a, i), place(bob.state.doc, b, j)));
     move(ada, 1, gap);
     meet(writers, "mine");
-    assert.deepEqual(text(server.doc).split("\n").sort(), ["alpha", "beta", "gamma"]);
+    assert.deepEqual(text(server.doc).split("\n").sort(), left);
   });
 
 test("a line put above one that another person has moved away stays where it was put", () => {
@@ -203,4 +204,65 @@ test("a line put above one that another person has moved away stays where it was
   move(bob, 0, 3);
   move(ada, 1, 0);
   assert.equal(meet(writers, "theirs"), 'doc(p("beta"), p("gamma"), p("alpha"))');
+});
+
+test("a letter taken out in one place and typed in another is no move", () => {
+  const writers = two(note("the cat", "abc")),
+    { ada, bob, server } = writers;
+  bob.select(place(bob.state.doc, 0, 4));
+  bob.type("big ");
+  const at = place(ada.state.doc, 0, 4);
+  ada.apply(ada.state.tr.delete(at, at + 1));
+  ada.select(place(ada.state.doc, 1, 3));
+  ada.type("c");
+  meet(writers, "mine");
+  assert.equal(text(server.doc), "the big at\nabcc");
+});
+
+test("a move says so as it is sent, and a cut and put without it is none", () => {
+  for (const marked of [true, false]) {
+    const writers = two(note("alpha", "beta", "gamma")),
+      { ada, bob, server } = writers;
+    bob.select(place(bob.state.doc, 1, 2));
+    bob.type("XY");
+    const { apply, state } = ada,
+      [from, to] = [place(state.doc, 1) - 1, place(state.doc, 2) - 1],
+      tr = state.tr.delete(from, to);
+    tr.insert(tr.doc.content.size, state.doc.child(1));
+    apply(marked ? tr.setMeta(moveMeta, true) : tr);
+    meet(writers, "mine");
+    assert.equal(text(server.doc).split("\n").includes("beXYta"), marked, text(server.doc));
+  }
+});
+
+// What is typed at the start of a moved line goes with it. A range from the line above into those letters must still
+// end where the line was: with its end gone along, it would take in all that stands between.
+for (const deletes of [true, false])
+  test(`a ${deletes ? "deletion" : "selection"} that ends in one's own letters in a moved line takes no line between`, () => {
+    const writers = two(note("alpha", "moved", "keep me", "last")),
+      { ada, bob, server } = writers;
+    ada.select(place(ada.state.doc, 1));
+    ada.type("12 ");
+    const [from, to] = [place(ada.state.doc, 0, 3), place(ada.state.doc, 1, 3)];
+    if (deletes) ada.apply(ada.state.tr.delete(from, to));
+    else ada.select(from, to);
+    move(bob, 1, 4);
+    bob.send();
+    ada.read();
+    const { selection } = ada.state;
+    if (!deletes) assert.equal(ada.state.doc.textBetween(selection.from, selection.to, "/"), "ha");
+    meet(writers, "theirs");
+    assert.deepEqual(text(server.doc).split("\n"), [deletes ? "alp" : "alpha", "keep me", "last", "12 moved"]);
+  });
+
+test("a selection back over one's own letters, typed where another has dragged a word away, takes no more", () => {
+  const writers = two(note("aaa WORD bbb ccc")),
+    { ada, bob, server } = writers;
+  ada.select(place(ada.state.doc, 0, 4));
+  ada.type("12 ");
+  ada.select(place(ada.state.doc, 0, 2), place(ada.state.doc, 0, 6));
+  ada.type("Z");
+  drag(bob, place(bob.state.doc, 0, 4), place(bob.state.doc, 0, 9), place(bob.state.doc, 0, 16));
+  meet(writers, "theirs");
+  assert.match(text(server.doc), /aaZbbb ccc/);
 });

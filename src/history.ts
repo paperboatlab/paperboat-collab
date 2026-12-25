@@ -22,6 +22,7 @@ import {
   type StepMap,
   Transform,
 } from "prosemirror-transform";
+import { isMoved, markMoved } from "./moved.js";
 import { towards } from "./towards.js";
 
 // prosemirror-history's state, which it keeps to itself: `done` and `undone`, each a list of steps that take one change
@@ -184,7 +185,8 @@ function ours(from: number, to: number, maps: Mapping): Range[] {
     if (last?.from === at.pos + 1) last.from = at.pos;
     else runs.push({ from: at.pos, to: at.pos + 1 });
   }
-  return runs;
+  // a move made since can have changed their order, and they are taken from right to left
+  return runs.sort((p, q) => q.from - p.from);
 }
 const taken = ({ from, to }: Range) => new ReplaceStep(from, to, Slice.empty);
 /** `original` as steps that take out only what is ours, from right to left. What was replaced comes back once, at the
@@ -356,7 +358,9 @@ function pop(branch: Branch, state: EditorState) {
     before.push(new Bare(item.map));
     const since = maps.slice(mapFrom),
       step = item.step.map(since),
+      at = tr.steps.length,
       done = step && around(tr, step, item.step, since, exact);
+    if (isMoved(item.step)) tr.steps.slice(at).forEach(markMoved);
     if (!done && puts(item.step)) stays = true;
     mapFrom--;
     done?.maps.forEach((map, n) => {
@@ -394,7 +398,10 @@ const command =
       from = h && (isRedo ? h.hist.undone : h.hist.done);
     if (!h || !from?.eventCount) return false;
     if (!dispatch) return true;
-    if (!othersSince(from)) return (isRedo ? plainRedo : plainUndo)(state, dispatch, view);
+    if (!othersSince(from)) {
+      const plain = isRedo ? plainRedo : plainUndo;
+      return plain(state, (tr) => dispatch(moving(from, tr)), view);
+    }
     let popped = pop(from, state);
     // nothing of it is left to take back: the one before it
     while (!popped.tr.docChanged && popped.left.eventCount) popped = pop(popped.left, state);
@@ -411,6 +418,14 @@ const command =
     );
     return true;
   };
+
+/** `tr`, ProseMirror's own undo of the newest change of `branch`: of the steps that take back moved ones, moved. */
+function moving({ items }: Branch, tr: Transaction): Transaction {
+  // with nothing come in since, its steps are those of the items, the newest first
+  for (let i = 0; i < tr.steps.length; i++)
+    if (isMoved(items.get(items.length - 1 - i).step as Step)) markMoved(tr.steps[i]);
+  return tr;
+}
 
 /** Whether anything that is no step of the history came in since the newest change of `branch` began. */
 function othersSince({ items }: Branch): boolean {

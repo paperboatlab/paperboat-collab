@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { type Node, Schema } from "prosemirror-model";
 import { liftTarget } from "prosemirror-transform";
-import { redo, undo } from "@paperboatlab/collab/rich-text";
+import { moveMeta, redo, undo } from "@paperboatlab/collab/rich-text";
 import { type Act, type Kind, made, smallest, wrong } from "./rounds.ts";
 import { note, schema, Server, Writer } from "./writers.ts";
 
@@ -96,6 +96,57 @@ const found: [name: string, kind: Kind, acts: Act[]][] = [
       ["bob", "paste", 0, 1],
     ],
   ],
+  [
+    "a paste over what one dragged, where another has dragged a letter off, takes no line between",
+    "edits",
+    [
+      ["bob", "type", 0, 2],
+      ["bob", "send"],
+      ["ada", "read"],
+      ["bob", "drag", 4],
+      ["ada", "drag", 2, 2, 43],
+      ["ada", "paste", 42, 1],
+    ],
+  ],
+  [
+    "a paste over one's own words takes nothing that was dragged in beside them",
+    "edits",
+    [
+      ["bob", "type"],
+      ["bob", "send"],
+      ["ada", "read"],
+      ["ada", "paste"],
+      ["ada", "cut", 6, 3],
+      ["ada", "drag", 3, 2, 44],
+      ["ada", "paste", 0, 4],
+      ["bob", "drag", 42, 1],
+    ],
+  ],
+  [
+    "Ctrl Z takes back a paste made before a drag that found no place",
+    "adds",
+    [
+      ["ada", "drag", 12, 3, 24],
+      ["ada", "rest"],
+      ["ada", "paste", 21, 1],
+      ["ada", "send"],
+      ["ada", "drag", 20, 1],
+      ["bob", "paste", 13, 0, 1],
+      ["ada", "undo"],
+    ],
+  ],
+  [
+    "Ctrl Z of a paste that another person has dragged a word of to the front takes none of what they typed",
+    "edits",
+    [
+      ["ada", "paste"],
+      ["ada", "send"],
+      ["ada", "undo"],
+      ["bob", "send"],
+      ["bob", "drag", 1, 1],
+      ["bob", "type", 3, 0, 1],
+    ],
+  ],
 ];
 for (const [name, kind, acts] of found) test(name, () => assert.equal(wrong(acts, kind, true), undefined));
 
@@ -172,7 +223,12 @@ const quoted = () => {
     const { apply, state } = writers.ada,
       [at] = lines(state.doc, "two"),
       line = state.doc.child(1).child(1);
-    apply(state.tr.delete(at, at + line.nodeSize).insert(0, line));
+    apply(
+      state.tr
+        .delete(at, at + line.nodeSize)
+        .insert(0, line)
+        .setMeta(moveMeta, true),
+    );
   };
   return { ...writers, lines, moveUp };
 };
