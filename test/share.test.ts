@@ -26,10 +26,8 @@ const live = { malachite: ["md"], julix: ["*"] };
 async function both(t: TestContext, at: ReturnType<typeof folders>) {
   const asked: { method?: string; url?: string; headers: http.IncomingHttpHeaders; body: string }[] = [];
   const sockets = new WebSocketServer({ noServer: true });
-  const door = await openDoor({
-    runtimeDir: at.runtimeDir,
-    hub: "h_furuta",
-    root: at.root,
+  const door = await openDoor({ ...at, hub: "h_furuta" });
+  door.open({
     live,
     request: async (req, res) => {
       let body = "";
@@ -116,7 +114,8 @@ test("a stream comes event by event, and ends on both sides when the page goes",
 });
 
 test("a WebSocket goes on both ways; one the share refuses is refused", async (t) => {
-  const { url, door, sockets } = await both(t, folders(t));
+  const at = folders(t),
+    { url, door, sockets } = await both(t, at);
   const ws = new WebSocket(`${url.replace("http", "ws")}/api/live/socket?window=w1`);
   const words: string[] = [];
   ws.on("message", (some) => words.push(String(some)));
@@ -127,8 +126,10 @@ test("a WebSocket goes on both ways; one the share refuses is refused", async (t
   const no = new WebSocket(`${url.replace("http", "ws")}/refused`);
   const [e] = await once(no, "error");
   assert.match(String(e), /403/);
-  // a share that ends can't be found any more, and still hears who it has until it lets them go
-  door.close();
+  // a share that ends can't be found any more, and has its folder and who came until it lets them go
+  door.end();
+  assert.equal(await findShare(at.runtimeDir, at.root), undefined);
+  await assert.rejects(openDoor({ ...at, hub: "h" }), SharedAlready);
   ws.send("last");
   while (words.length < 3) await once(ws, "message");
   assert.equal(words[2], "heard last");
@@ -140,8 +141,8 @@ test("a share that is killed: its page hears it, no app finds it, and the next s
   const at = folders(t);
   const script = `
     import { openDoor } from ${JSON.stringify(import.meta.resolve("@paperboatlab/collab/share"))};
-    await openDoor({ runtimeDir: process.argv[1], hub: "h", root: process.argv[2], live: {},
-      request: (_, res) => void res.writeHead(200).write("one"), upgrade: () => {} });
+    const door = await openDoor({ runtimeDir: process.argv[1], hub: "h", root: process.argv[2] });
+    door.open({ live: {}, request: (_, res) => void res.writeHead(200).write("one"), upgrade: () => {} });
     console.log("open");`;
   const killed = spawn(process.execPath, ["--input-type=module", "-e", script, at.runtimeDir, at.root]);
   t.after(() => killed.kill("SIGKILL"));
@@ -153,15 +154,36 @@ test("a share that is killed: its page hears it, no app finds it, and the next s
   await once(app, "listening");
   const url = `http://127.0.0.1:${(app.address() as AddressInfo).port}`;
   const stream = await fetch(url);
-  await assert.rejects(openDoor({ ...at, hub: "h", live: {}, request: () => {}, upgrade: () => {} }), SharedAlready);
+  await assert.rejects(openDoor({ ...at, hub: "h" }), SharedAlready);
 
   killed.kill("SIGKILL");
   await assert.rejects(stream.text()); // cut off, not ended
   assert.equal((await fetch(url)).status, 503);
   assert.deepEqual(fs.readdirSync(at.shares), [path.basename(share.socket)]);
   assert.equal(await findShare(at.runtimeDir, at.root), undefined);
-  const { door } = await both(t, at);
+  // of several that start at once, one takes it
+  const all = await Promise.allSettled(Array.from({ length: 8 }, () => openDoor({ ...at, hub: "h" })));
+  const [door, ...more] = all.flatMap((one) => (one.status === "fulfilled" ? [one.value] : []));
+  assert.equal(more.length, 0);
+  for (const one of all) if (one.status === "rejected") assert.ok(one.reason instanceof SharedAlready);
   assert.deepEqual(fs.readdirSync(at.shares), [path.basename(door.socket)]);
+  door.close();
+});
+
+test("a share has its folder from its first step, and no app finds it before it is ready", async (t) => {
+  const at = folders(t);
+  const door = await openDoor({ ...at, hub: "h" });
+  t.after(() => door.close());
+  await assert.rejects(openDoor({ ...at, hub: "h" }), SharedAlready);
+  assert.equal(await findShare(at.runtimeDir, at.root), undefined);
+  const early = http.get({ socketPath: door.socket, path: "/malachite/events", agent: false });
+  const [res] = (await once(early, "response")) as [http.IncomingMessage];
+  assert.equal(res.resume().statusCode, 503);
+  const other = path.join(at.tmp, "other");
+  fs.mkdirSync(other);
+  (await openDoor({ ...at, hub: "o", root: other })).close(); // another folder is free
+  door.open({ live, request: (_, answer) => void answer.end("here"), upgrade: () => {} });
+  assert.equal((await findShare(at.runtimeDir, at.root))?.socket, door.socket);
 });
 
 test("a folder or a socket that others can write is no share, and one that is a link neither", async (t) => {
@@ -178,10 +200,7 @@ test("a folder or a socket that others can write is no share, and one that is a 
   fs.mkdirSync(other);
   fs.symlinkSync(at.shares, path.join(other, "shares"));
   assert.equal(await findShare(other, at.root), undefined);
-  await assert.rejects(
-    openDoor({ runtimeDir: other, root: other, hub: "h", live: {}, request: () => {}, upgrade: () => {} }),
-    /is not a folder of this user's/,
-  );
+  await assert.rejects(openDoor({ runtimeDir: other, root: other, hub: "h" }), /is not a folder of this user's/);
 });
 
 const somebody = [
