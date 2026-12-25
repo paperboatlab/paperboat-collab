@@ -1,85 +1,10 @@
 // Several people type at one place of a note at once: each word stays whole, whoever's change comes first.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { type Node, Schema } from "prosemirror-model";
-import { EditorState, TextSelection, type Transaction } from "prosemirror-state";
-import type { ReplaceStep, Step } from "prosemirror-transform";
-import { liveKey, livePlugin, ownHistory, receive, undo } from "@paperboatlab/collab/rich-text";
+import type { Node } from "prosemirror-model";
+import type { ReplaceStep } from "prosemirror-transform";
+import { note, random, Server, text, Writer } from "./writers.ts";
 
-const schema = new Schema({ nodes: { doc: { content: "paragraph+" }, paragraph: { content: "text*" }, text: {} } });
-const note = (...lines: string[]) =>
-  schema.node(
-    "doc",
-    null,
-    lines.map((line) => schema.node("paragraph", null, line ? [schema.text(line)] : [])),
-  );
-const text = (doc: Node) => doc.textBetween(0, doc.content.size, "\n");
-
-/** What the server does: changes go in one after the other, and only on top of all that came before. */
-class Server {
-  readonly log: Step[] = [];
-  doc: Node;
-  constructor(doc: Node) {
-    this.doc = doc;
-  }
-  take(steps: readonly Step[]) {
-    for (const step of steps) {
-      const next = step.apply(this.doc).doc;
-      assert.ok(next);
-      this.doc = next;
-      this.log.push(step);
-    }
-  }
-}
-class Writer {
-  state: EditorState;
-  /** How often the window was told that words have no place. */
-  lost = 0;
-  private readonly server: Server;
-  constructor(server: Server, caret: number) {
-    this.server = server;
-    this.state = EditorState.create({
-      doc: server.doc,
-      plugins: [...ownHistory(100), livePlugin({ serialize: text, snapshot: () => server.doc })],
-    });
-    this.apply(this.state.tr.setMeta(liveKey, { joined: { epoch: 1, version: 0, written: 0, unconfirmed: [] } }));
-    this.select(caret);
-  }
-  private readonly apply = (tr: Transaction) => {
-    this.state = this.state.apply(tr);
-  };
-  get live() {
-    const live = liveKey.getState(this.state);
-    assert.ok(live);
-    return live;
-  }
-  select(anchor: number, head = anchor) {
-    this.apply(this.state.tr.setSelection(TextSelection.create(this.state.doc, anchor, head)));
-  }
-  type(letters: string) {
-    for (const letter of letters)
-      this.apply(letter === "\n" ? this.state.tr.split(this.state.selection.head) : this.state.tr.insertText(letter));
-  }
-  /** The others' changes come in. */
-  read() {
-    const news = this.server.log.slice(this.live.version);
-    if (!news.length) return;
-    const got = receive(this.state, news);
-    assert.ok(got);
-    if (got.lost !== null) this.lost++;
-    this.apply(got.tr);
-  }
-  /** What is still to be sent goes out, and the server takes it. */
-  send() {
-    this.read();
-    const { unconfirmed } = this.live;
-    this.server.take(unconfirmed.map((u) => u.step));
-    this.apply(this.state.tr.setMeta(liveKey, { ack: unconfirmed.length, version: this.server.log.length }));
-  }
-  undoAll() {
-    while (undo(this.state, this.apply));
-  }
-}
 function two(line: string, caret = line.length + 1) {
   const server = new Server(note(line, "end"));
   return { server, ada: new Writer(server, caret), bob: new Writer(server, caret) };
@@ -335,16 +260,6 @@ for (const [what, from, to] of [
     assert.equal(text(server.doc), what === "over" ? "one Bobada\nend" : "one adaBob\nend");
     assert.equal(ada.lost, 0);
   });
-
-function random(seed: number) {
-  let a = seed;
-  return () => {
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 test("three people type at one place at random: everyone's lines stay in one piece, and undo takes back only one's own", () => {
   for (let seed = 1; seed <= 60; seed++) {
