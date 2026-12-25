@@ -2,8 +2,9 @@
 // the words stay at their old place, once.
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { Node } from "prosemirror-model";
+import { type Node, Slice } from "prosemirror-model";
 import { TextSelection } from "prosemirror-state";
+import { ReplaceStep, StepMap } from "prosemirror-transform";
 import { moveMeta } from "@paperboatlab/collab/rich-text";
 import { note, schema, Server, text, Writer } from "./writers.ts";
 
@@ -265,4 +266,62 @@ test("a selection back over one's own letters, typed where another has dragged a
   drag(bob, place(bob.state.doc, 0, 4), place(bob.state.doc, 0, 9), place(bob.state.doc, 0, 16));
   meet(writers, "theirs");
   assert.match(text(server.doc), /aaZbbb ccc/);
+});
+
+// A window with much still to send, offline say, mustn't stand still when another person moves a line. The places it
+// takes through a map are counted: a busy computer is slow at any time.
+/** How many places `ada` takes through a map to read the others' `change`, with 800 typos still to be sent. */
+function walked(change: (writers: ReturnType<typeof two>) => void) {
+  const writers = two(note(...Array.from({ length: 20 }, (_, i) => `line ${i}`))),
+    { ada } = writers;
+  change(writers);
+  ada.select(place(ada.state.doc, 10));
+  for (let i = 0; i < 800; i++) {
+    ada.type("xy");
+    ada.apply(ada.state.tr.delete(ada.state.selection.head - 1, ada.state.selection.head));
+  }
+  const { map, mapResult } = StepMap.prototype;
+  let places = 0;
+  StepMap.prototype.map = function (pos, assoc) {
+    places++;
+    return map.call(this, pos, assoc);
+  };
+  StepMap.prototype.mapResult = function (pos, assoc) {
+    places++;
+    return mapResult.call(this, pos, assoc);
+  };
+  try {
+    ada.read();
+  } finally {
+    Object.assign(StepMap.prototype, { map, mapResult });
+  }
+  return places;
+}
+/** `bob` sends what `change` made. */
+const theirs =
+  (change: (bob: Writer) => void) =>
+  ({ bob }: ReturnType<typeof two>) => {
+    change(bob);
+    bob.send();
+  };
+
+test("a moved line costs a window with much still to send little more than a typed letter", () => {
+  const typed = walked(
+      theirs((bob) => {
+        bob.select(place(bob.state.doc, 15));
+        bob.type("z");
+      }),
+    ),
+    moved = walked(theirs((bob) => move(bob, 10, 20)));
+  assert.ok(moved < 2 * typed, `${moved} places for the move, ${typed} for the letter`);
+});
+
+test("a step that says it moved and moves nothing is no move", () => {
+  const empty = (marked: boolean) =>
+    walked(({ server }) =>
+      server.take(
+        Array.from({ length: 400 }, () => Object.assign(new ReplaceStep(5, 5, Slice.empty), { moved: marked })),
+      ),
+    );
+  assert.equal(empty(true), empty(false));
 });

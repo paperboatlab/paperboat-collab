@@ -224,16 +224,54 @@ function isMove(change: Unconfirmed[]): boolean {
  *  typed there. */
 const carries = (take: Step, insert: Step, taken: Slice) =>
   take instanceof ReplaceStep &&
+  take.from < take.to &&
   !take.slice.size &&
   insert instanceof ReplaceStep &&
   insert.from === insert.to &&
   insert.slice.eq(taken);
 
 /** What a move takes out of one place and puts in at another: the map that takes it out, mirrored with the next one,
- *  which puts it in, and where it stood before. `inline`: it was a piece of a line, or of lines, not whole blocks. */
-type Moved = { at: number; from: number; to: number; inline: boolean; own?: boolean };
+ *  which puts it in, and where it stood before. `inline`: it was a piece of a line, or of lines, not whole blocks.
+ *  `path`: where the piece stands before each map after those two, its start and its end in turn, as far as asked. */
+type Moved = { at: number; from: number; to: number; inline: boolean; own?: boolean; path?: number[] };
 /** Where a step that went on again was made: the maps from `start` on lead from `pos` to it. */
 type Origin = { start: number; pos: number } | undefined;
+
+/** Where what `m` put in stands before the map at `end`. The way there is the same for each step that asks, so what it
+ *  passes of the first `good` maps, which are there to stay, is kept in `path`. */
+function pieceBefore(
+  maps: readonly StepMap[],
+  pairs: number[],
+  origins: Origin[],
+  m: Moved,
+  end: number,
+  path: number[],
+  good: number,
+): [number, number] {
+  const first = m.at + 2;
+  if (!path.length)
+    maps[m.at + 1].forEach((_, __, from, to) => {
+      path.splice(0, 2, from, to);
+    });
+  let i = Math.min(end, first + path.length / 2 - 1),
+    lo = path[2 * (i - first)],
+    hi = path[2 * (i - first) + 1];
+  for (; i < end; i++) {
+    const map = maps[i];
+    let along = false;
+    // The side matters only where something is put in at an edge. That is part of the piece if it stood there before
+    // the move.
+    if (map.map(lo, -1) !== map.map(lo, 1) || map.map(hi, -1) !== map.map(hi, 1)) {
+      const of = origins[i],
+        p = of && of.start <= m.at ? new Mapping(maps, pairs, of.start, m.at).map(of.pos, 1) : -1;
+      along = p >= m.from && p <= m.to;
+    }
+    lo = map.map(lo, along ? -1 : 1);
+    hi = map.map(hi, along ? 1 : -1);
+    if (i < good) path.push(lo, hi);
+  }
+  return [lo, hi];
+}
 
 /** The maps from `start` on, for the place or range of `step` (of a selection, too). A range that crosses an end of
  *  what has moved keeps to the old place: with one end alone in the new one, it would take in all that stands between.
@@ -242,51 +280,53 @@ type Origin = { start: number; pos: number } | undefined;
 function mappingSince(
   maps: readonly StepMap[],
   mirrors: number[],
+  inner: number[],
   moves: Moved[],
   origins: Origin[],
   through: ReadonlySet<number>,
+  good: number,
   start: number,
   step: object,
 ): Mapping & { held?: boolean; straight?: Mapping } {
   const { pos, from = pos ?? 0, to = pos === undefined ? from : pos + 1 } = step as Partial<Record<string, number>>;
   let pairs = mirrors,
-    held = false;
+    held = false,
+    // `from` and `to` as they stand before the map at `reached`, and after all of them
+    reached = start,
+    a = from,
+    b = to,
+    all: [number, number] | undefined;
   for (const m of moves) {
     if (m.at < start) continue;
-    const before = new Mapping(maps, pairs, start, m.at),
+    // The others' moves come first, in order, and no pair reaches across one: on from the one before. A move made
+    // here is looked at from the start.
+    const near = pairs === mirrors ? inner : pairs,
+      before = new Mapping(maps, near, m.own ? start : reached, m.at),
+      x = before.map(m.own ? from : a, 1),
+      y = from < to ? before.map(m.own ? to : b, -1) : x;
+    if (!m.own) [reached, a, b] = [m.at, x, y];
+    // with a pair left out the way is another one, and is kept for this time only
+    const kept = pairs === mirrors;
+    if (kept) m.path ??= [];
+    const path = (kept && m.path) || [],
+      piece = (end: number) =>
+        pieceBefore(maps, pairs === mirrors ? inner : pairs, origins, m, end, path, kept ? good : maps.length),
       found = (p: number, side: number) => (p > m.from && p < m.to) || p === (side > 0 ? m.from : m.to),
-      a = before.map(from, 1),
-      // where the moved piece stands before the map at `end`
-      piece = (end: number): [number, number] => {
-        let lo = 0,
-          hi = 0;
-        maps[m.at + 1].forEach((_, __, from, to) => {
-          lo = from;
-          hi = to;
-        });
-        for (let i = m.at + 2; i < end; i++) {
-          // what is put in at an edge of the piece is part of it if it stood there before the move
-          const of = origins[i],
-            p = of && of.start <= m.at ? new Mapping(maps, pairs, of.start, m.at).map(of.pos, 1) : -1,
-            along = p >= m.from && p <= m.to;
-          lo = maps[i].map(lo, along ? -1 : 1);
-          hi = maps[i].map(hi, along ? 1 : -1);
-        }
-        return [lo, hi];
-      },
       within = (p: number, end: number) => {
         const [lo, hi] = piece(end);
         return m.inline ? p >= lo && p <= hi : p > lo && p < hi;
       };
-    let crosses = from < to ? found(a, 1) !== found(before.map(to, -1), -1) : !m.inline && (a === m.from || a === m.to);
+    let crosses = from < to ? found(x, 1) !== found(y, -1) : !m.inline && (x === m.from || x === m.to);
     // For another person's move, the ends as they stand after it all tell more: moves made here can part them before it.
     if (from < to && !m.own) {
       // Whether each end has gone along, where it stands after it all: a start stands before what it went with, an
       // end behind it. One alone crosses. Neither, if the move parted them: what had gone along has been taken out.
-      const all = new Mapping(maps, pairs, start),
-        [lo, hi] = piece(maps.length),
-        one = all.map(from, 1),
-        other = all.map(to, -1),
+      if (!all) {
+        const whole = new Mapping(maps, pairs, start);
+        all = [whole.map(from, 1), whole.map(to, -1)];
+      }
+      const [lo, hi] = piece(maps.length),
+        [one, other] = all,
         first = one >= lo && one < hi,
         last = other > lo && other <= hi;
       crosses = first !== last || (!first && crosses);
@@ -295,7 +335,8 @@ function mappingSince(
     held ||= from < to;
     // neither the move itself takes an end along, nor what was typed here and went into the piece
     pairs = pairs.filter((_, i) => {
-      const [first, then] = pairs.slice(i - (i % 2));
+      const first = pairs[i - (i % 2)],
+        then = pairs[i - (i % 2) + 1];
       if (first === m.at && then === m.at + 1) return false;
       if (first >= m.at || then <= m.at + 1) return true;
       let into = false;
@@ -304,6 +345,7 @@ function mappingSince(
       });
       return !into;
     });
+    [reached, a, b, all] = [start, from, to, undefined];
   }
   // By way of the old place of a move made here, an end that is moved off it can come out where that move began, far
   // from the other one. So there is a mapping without those ways (`through`) too.
@@ -351,6 +393,9 @@ function again(
     // looks at the first pair that a step is in, so those of an undo stand in front. One list for all: a long queue
     // would be slow with a copy for each step.
     mirrors: number[] = [],
+    // those of them that lie before the steps that go on again, in the same order: all that a way up to a move can
+    // take, and a short list to look in
+    inner: number[] = [],
     moves: Moved[] = [],
     origins: Origin[] = [],
     // the maps whose pair only says where a place in a move made here was before it
@@ -359,9 +404,11 @@ function again(
     move = (at: number, own?: boolean) => {
       const { from, to } = tr.steps[at] as ReplaceStep;
       mirrors.unshift(at, at + 1);
+      inner.unshift(at, at + 1);
       moves.push({ at, from, to, inline: tr.docs[at].resolve(from).parent.inlineContent, own });
     },
-    since = (start: number, step: object) => mappingSince(maps, mirrors, moves, origins, through, start, step),
+    since = (start: number, step: object) =>
+      mappingSince(maps, mirrors, inner, moves, origins, through, maps.length, start, step),
     madeAt = (at: number, start: number, step: Step) => {
       origins[at] = { start, pos: (step as Partial<ReplaceStep>).from ?? -1 };
     };
@@ -379,7 +426,8 @@ function again(
   };
   // the others' moves: what was typed here in what they moved goes where that went
   for (let i = n; i + 1 < tr.steps.length; i++) {
-    const [take, insert] = tr.steps.slice(i);
+    const take = tr.steps[i],
+      insert = tr.steps[i + 1];
     if (!isMoved(take) || !isMoved(insert) || !(take instanceof ReplaceStep)) continue;
     if (carries(take, insert, tr.docs[i].slice(take.from, take.to))) move(i);
   }
@@ -412,7 +460,7 @@ function again(
     let taken = Slice.empty,
       changed = false;
     for (const [i, { step: original, inverted, goesOn }] of change.entries()) {
-      const mapping = mappingSince(done, pairs, moves, origins, through, n - k - i, original),
+      const mapping = mappingSince(done, pairs, inner, moves, origins, through, maps.length, n - k - i, original),
         inserts = original instanceof ReplaceStep && original.from === original.to;
       let step = late(original, mapping, inserts && keeps(original, mapping, trial.doc, goesOn));
       if (step && plain && i) step = new ReplaceStep((step as ReplaceStep).from, (step as ReplaceStep).from, taken);
@@ -458,7 +506,10 @@ function again(
       // move that doesn't go in, only that far.
       if (plain && (!goes || met)) through.add(n - 2 - k);
       if (plain && !goes) move(n - 2 - k, true);
-      else if (plain && met) mirrors.unshift(n - 2 - k, n - 1 - k);
+      else if (plain && met) {
+        mirrors.unshift(n - 2 - k, n - 1 - k);
+        inner.unshift(n - 2 - k, n - 1 - k);
+      }
       first ||= !!take.first;
       for (const [i, { step, undo, goesOn }] of change.entries()) {
         const from = tr.steps.length;
@@ -515,8 +566,10 @@ function again(
         }
       wentOn(from, k);
       on.to = tr.steps.length;
-      if (which !== undefined) mirrors.push(n - 1 - k, n - 1 - which);
-      else if (on.mirror !== undefined) mirrors.push(n - 1 - k, on.mirror);
+      if (which !== undefined) {
+        mirrors.push(n - 1 - k, n - 1 - which);
+        inner.push(n - 1 - k, n - 1 - which);
+      } else if (on.mirror !== undefined) mirrors.push(n - 1 - k, on.mirror);
       continue;
     }
     if (original instanceof ReplaceStep && original.from === original.to) {
