@@ -19,6 +19,8 @@
     "./rich-text/presence": "./dist/rich-text-presence.js",
     "./code": "./dist/code.js",
     "./text": "./dist/text.js",
+    "./merge": "./dist/merge.js",
+    "./merge/view": "./dist/merge-view.js",
     "./file": "./dist/file.js",
     "./client": "./dist/client.js",
     "./serve": "./dist/serve.js",
