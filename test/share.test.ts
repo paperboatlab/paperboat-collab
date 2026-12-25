@@ -192,6 +192,37 @@ test("a share has its folder from its first step, and no app finds it before it 
   assert.equal((await findShare(at.runtimeDir, at.root))?.socket, door.socket);
 });
 
+test("what holds the name of a share's socket and is none is named, not tried for ever", async (t) => {
+  const at = folders(t);
+  const first = await openDoor({ ...at, hub: "h" });
+  const taken = first.socket;
+  first.close();
+  const script = `
+    import { openDoor } from ${JSON.stringify(import.meta.resolve("@paperboatlab/collab/share"))};
+    const door = await openDoor({ runtimeDir: process.argv[1], hub: "h", root: process.argv[2] }).catch((e) => e);
+    console.log(door.message ?? "open");
+    process.exit();`;
+  // in a process of its own: one that goes round for ever answers nothing
+  const said = () =>
+    spawnSync(process.execPath, ["--input-type=module", "-e", script, at.runtimeDir, at.root], {
+      encoding: "utf8",
+      timeout: 10_000,
+      killSignal: "SIGKILL",
+    }).stdout;
+  const named = `${taken} is in the way of the share's socket: remove it\n`;
+  fs.writeFileSync(taken, "left over");
+  assert.equal(said(), named);
+  fs.rmSync(taken);
+  fs.mkdirSync(taken);
+  assert.equal(said(), named);
+  fs.rmdirSync(taken);
+  // the socket of a share that others were let write to
+  const door = await openDoor({ ...at, hub: "h" });
+  t.after(() => door.close());
+  fs.chmodSync(door.socket, 0o666);
+  assert.equal(said(), named);
+});
+
 test("a folder or a socket that others can write is no share, and one that is a link neither", async (t) => {
   const at = folders(t);
   const { door } = await both(t, at);
