@@ -22,6 +22,7 @@
     "./file": "./dist/file.js",
     "./client": "./dist/client.js",
     "./serve": "./dist/serve.js",
+    "./share": "./dist/share.js",
     "./hub": "./dist/hub.js",
     "./canvas": "./dist/canvas.js",
     "./rich-text/server": "./dist/steps.js"
