@@ -1,11 +1,12 @@
 // The door between a running `paperboat share` and the host's own app servers on the same computer: a Unix socket in
-// Paperboat's runtime folder that speaks HTTP. A file has one live copy, at the share. So the share opens the door
-// (`openDoor`), and an app's server finds it by the folder it works in (`findShare`) and passes its page's live requests,
-// event stream and WebSocket on (`passOn`, `passUpgrade`).
+// Paperboat's runtime folder that speaks HTTP. A file has one live copy, at the share. So a share takes the folder before
+// it starts anything (`openDoor`), and a second share of it can't. When it is ready, an app's server finds it by the
+// folder it works in (`findShare`) and passes its page's live requests, event stream and WebSocket on (`passOn`,
+// `passUpgrade`).
 //
 // Only the user who shares can open the socket, so nothing on it asks who is there: it is the host. An app without a
 // share finds none and works as ever.
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import http, { type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
@@ -18,10 +19,11 @@ export type ShareHello = {
   hub: string;
   /** The shared folder, links resolved. */
   root: string;
-  /** Which app has the live copy of which files, by their ending without its dot; `*`: every other text. */
-  live: Record<string, string[]>;
+  /** Which app has the live copy of which files, by their ending without its dot; `*`: every other text. Not there while
+   *  the share is still starting. */
+  live?: Record<string, string[]>;
 };
-export type RunningShare = ShareHello & { socket: string };
+export type RunningShare = Required<ShareHello> & { socket: string };
 
 /** The longest a share may take to say what it is for. */
 const HELLO_MS = 1000;
@@ -54,7 +56,7 @@ function ask(socket: string): Promise<ShareHello | "gone" | undefined> {
         res.on("end", () => {
           try {
             const said = JSON.parse(text) as ShareHello;
-            resolve(said.version === 1 && typeof said.root === "string" && said.live ? said : undefined);
+            resolve(said.version === 1 && typeof said.root === "string" ? said : undefined);
           } catch {
             resolve(undefined);
           }
@@ -66,31 +68,37 @@ function ask(socket: string): Promise<ShareHello | "gone" | undefined> {
   });
 }
 
-/** The sockets in the runtime folder that are this user's. */
-function sockets(runtimeDir: string) {
-  const folder = doors(runtimeDir);
-  if (!ownAlone(folder, "isDirectory")) return [];
-  return fs
-    .readdirSync(folder)
-    .filter((name) => name.endsWith(".sock"))
-    .map((name) => path.join(folder, name))
-    .filter((file) => ownAlone(file, "isSocket"));
+/** The sockets of shares of `root` (its real path) in the runtime folder that are this user's, the last made first. They
+ *  are numbered: a share takes the next number, which only one can, and one that was killed leaves its own behind. */
+function sockets(runtimeDir: string, root: string) {
+  const folder = doors(runtimeDir),
+    name = createHash("sha256").update(root).digest("hex").slice(0, 16);
+  const at = (n: number) => path.join(folder, `${name}-${n}.sock`);
+  const numbers = ownAlone(folder, "isDirectory")
+    ? fs.readdirSync(folder).flatMap((file) => {
+        const n = Number(file.startsWith(`${name}-`) ? /-([1-9]\d{0,8})\.sock$/.exec(file)?.[1] : undefined);
+        return n && ownAlone(at(n), "isSocket") ? [n] : [];
+      })
+    : [];
+  numbers.sort((a, b) => b - a);
+  return { found: numbers.map(at), next: at((numbers[0] ?? 0) + 1) };
 }
 
-/** The running share of the folder `root`, or undefined. Cheap enough to ask every two seconds while a file is open: it
- *  reads one small folder and asks what is in it. `runtimeDir`: Paperboat's runtime folder. */
+/** The running share of the folder `root`, or undefined, also while it is still starting. Cheap enough to ask every two
+ *  seconds while a file is open: it reads one small folder and asks what is in it. `runtimeDir`: Paperboat's runtime
+ *  folder. */
 export async function findShare(runtimeDir: string, root: string): Promise<RunningShare | undefined> {
   let real: string;
   let found: string[];
   try {
     real = fs.realpathSync(root);
-    found = sockets(runtimeDir);
+    ({ found } = sockets(runtimeDir, real));
   } catch {
     return undefined;
   }
   for (const socket of found) {
     const said = await ask(socket);
-    if (said !== "gone" && said?.root === real) return { ...said, socket };
+    if (said !== "gone" && said?.root === real && said.live) return { ...said, live: said.live, socket };
   }
   return undefined;
 }
@@ -177,50 +185,80 @@ export class SharedAlready extends Error {}
 export type Door = {
   /** Its socket. */
   socket: string;
+  /** The share's servers answer: apps find it from now on, and what they pass on goes to `request` and `upgrade`. */
+  open(o: {
+    live: Required<ShareHello>["live"];
+    request(req: IncomingMessage, res: ServerResponse): void;
+    upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void;
+  }): void;
   /** Nobody finds it any more. Who came through it already stays until the share lets them go: it writes first. */
   close(): void;
 };
 
-/** The share's side: a socket that answers `GET /` with what the share is for, and hands every other request, and each
- *  WebSocket, to the share. Open it when the share's servers answer. The sockets that killed shares left are removed.
- *  Throws `SharedAlready`, or an Error when that folder isn't this user's or its path is too long. */
-export async function openDoor(o: {
-  runtimeDir: string;
-  hub: string;
-  root: string;
-  live: ShareHello["live"];
-  request(req: IncomingMessage, res: ServerResponse): void;
-  upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void;
-}): Promise<Door> {
+/** The share takes the folder `root`, before it starts anything: of two that begin at once, one gets it. The socket
+ *  answers `GET /` with what the share is for, and hands every other request, and each WebSocket, to the share once that
+ *  has opened it. Throws `SharedAlready`, or an Error when the runtime folder isn't this user's or its path is too
+ *  long. */
+export async function openDoor(o: { runtimeDir: string; hub: string; root: string }): Promise<Door> {
   const folder = doors(o.runtimeDir);
   const root = fs.realpathSync(o.root);
   fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
   if (!own(folder, "isDirectory")) throw new Error(`${folder} is not a folder of this user's`);
   fs.chmodSync(folder, 0o700);
-  for (const socket of sockets(o.runtimeDir)) {
-    const said = await ask(socket);
-    if (said === "gone") fs.rmSync(socket, { force: true });
-    else if (said?.root === root) throw new SharedAlready(`${root} is shared already`);
-  }
-  const name = path.join(folder, `${process.pid}-${randomBytes(4).toString("hex")}`);
-  const socket = `${name}.sock`;
-  if (Buffer.byteLength(socket) > PATH_MAX) throw new Error(`${socket} is too long for a socket`);
-  const hello: ShareHello = { version: 1, hub: o.hub, root, live: o.live };
+  const hello: ShareHello = { version: 1, hub: o.hub, root };
+  let to: Parameters<Door["open"]>[0] | undefined;
   const server = http.createServer((req, res) => {
-    if (req.method !== "GET" || req.url !== "/") return o.request(req, res);
-    res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-    res.end(JSON.stringify(hello));
+    if (req.method === "GET" && req.url === "/") {
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      res.end(JSON.stringify(hello));
+    } else if (to) to.request(req, res);
+    else res.writeHead(503, { "cache-control": "no-store" }).end();
   });
-  server.on("upgrade", o.upgrade);
+  server.on("upgrade", (req, socket, head) => (to ? to.upgrade(req, socket, head) : socket.destroy()));
+
+  /** The sockets that killed shares of this folder left, and the next number. Any other share has the folder, also one
+   *  that is too busy to answer. */
+  const look = async (own?: string) => {
+    const { found, next } = sockets(o.runtimeDir, root),
+      old = found.filter((one) => one !== own);
+    for (const one of old) if ((await ask(one)) !== "gone") throw new SharedAlready(`${root} is shared already`);
+    return { old, next };
+  };
   // made under another name: a socket that is found always answers
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(`${name}.new`, resolve);
-  });
-  fs.chmodSync(`${name}.new`, 0o600);
-  fs.renameSync(`${name}.new`, socket);
+  const made = path.join(folder, `${process.pid}-${randomBytes(4).toString("hex")}`);
+  let socket = "";
+  try {
+    while (!socket) {
+      const { next } = await look();
+      if (Buffer.byteLength(next) > PATH_MAX) throw new Error(`${next} is too long for a socket`);
+      if (!server.listening) {
+        await new Promise<void>((resolve, reject) => {
+          server.once("error", reject);
+          server.listen(made, resolve);
+        });
+        fs.chmodSync(made, 0o600);
+      }
+      try {
+        fs.linkSync(made, next); // fails when another share took that number meanwhile
+        socket = next;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      }
+    }
+    for (const one of (await look(socket)).old) fs.rmSync(one, { force: true });
+  } catch (e) {
+    if (socket) fs.rmSync(socket, { force: true });
+    server.close();
+    throw e;
+  } finally {
+    fs.rmSync(made, { force: true });
+  }
   return {
     socket,
+    open(then) {
+      to = then;
+      hello.live = then.live;
+    },
     close() {
       fs.rmSync(socket, { force: true });
       server.close();
