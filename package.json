@@ -22,6 +22,7 @@
     "./merge": "./dist/merge.js",
     "./merge/view": "./dist/merge-view.js",
     "./file": "./dist/file.js",
+    "./hold": "./dist/hold.js",
     "./client": "./dist/client.js",
     "./serve": "./dist/serve.js",
     "./share": "./dist/share.js",

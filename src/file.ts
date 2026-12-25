@@ -7,6 +7,7 @@ import { type Batch, matchesPosition, OrderedSession, type Scope } from "./core.
 import { common, diff } from "./diff.js";
 import type { Adapter } from "./document.js";
 import { LIMIT, unfit } from "./fit.js";
+import { type Hold, held } from "./hold.js";
 import { type Break, type FileText, fileText } from "./text.js";
 import { type Answer, type LiveRoute, STEPS } from "./transport.js";
 
@@ -17,6 +18,10 @@ export type LiveFileOptions = {
   workspace: string;
   /** The file's path in it, as the pages name it. */
   path: string;
+  /** Where the file is on disk, when other programs write it too (the app's own window, for one): each change is then
+   *  made while the file is held (./hold), from reading it to writing it. The whole process waits for another's hold: a
+   *  few milliseconds, and 5 seconds for one that a crash left behind. */
+  file?: string;
   /** The file's text now; throws when it can't be shared (gone, a link, too large). */
   read(): string;
   /** Replaces the file, calling `unchanged` just before: it throws when the file isn't what was last read. */
@@ -119,6 +124,7 @@ export function liveFile<S = FileText, O = CodeChange>(o: LiveFileOptions & { fo
     state = format.read(raw),
     written = 0,
     sequence = 0,
+    holding: Hold | undefined, // while a request that may write is served
     // the file as it last came from outside, and the lines of the live text that weren't in it: those typed here
     outside = raw;
   const typed = new Set<string>();
@@ -197,7 +203,9 @@ export function liveFile<S = FileText, O = CodeChange>(o: LiveFileOptions & { fo
     try {
       const text = format.serialize(state);
       o.write(text, () => {
+        holding?.keep();
         if (o.read() !== raw) throw new Error("Replaced");
+        if (holding?.stands() === false) throw new Error("Held by another program");
       });
       raw = text;
       const stored = o.read();
@@ -218,6 +226,18 @@ export function liveFile<S = FileText, O = CodeChange>(o: LiveFileOptions & { fo
   function handle(scope: Scope, route: LiveRoute, b: Fields): Answer {
     if (!order.permits(scope)) return reply(403);
     if (route === "leave" && !b.flush) return reply(200);
+    if (o.file === undefined || holding || !/^(steps|save|leave)$/.test(route)) return answer(scope, route, b);
+    return held(o.file, (hold) => {
+      holding = hold;
+      try {
+        return answer(scope, route, b);
+      } finally {
+        holding = undefined;
+      }
+    });
+  }
+
+  function answer(scope: Scope, route: LiveRoute, b: Fields): Answer {
     try {
       if (route === "keep" && typeof b.text === "string") return reply(200, { kept: keep(b.text) });
       refresh();
