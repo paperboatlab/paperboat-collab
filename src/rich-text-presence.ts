@@ -18,7 +18,14 @@ export type RichTextPresenceOptions = {
   textPointers?: (layer: HTMLElement, content: HTMLElement) => (points: TextPointer[]) => void;
   /** Return the node view root for an embedded surface. Other targets use text edges. */
   pointTarget?: (target: Element) => Element | null;
+  /** Whether this field inside the editor writes the editor's text, and keeps the editor's selection where its own caret is
+   *  (a card's). While another one has the focus (a code block's language) nobody is told of a selection. */
+  writes?: (field: Element) => boolean;
+  /** Where the text from `from` to `to` (a caret: both the same) is on the screen, when a node view draws it as something
+   *  else than text: in viewport pixels, none when it can't be seen. Undefined: it is text. */
+  drawn?: (view: EditorView, from: number, to: number) => readonly Box[] | undefined;
 };
+type Box = { left: number; top: number; right: number; bottom: number };
 
 type Peer = { name: string; color: number; value: TextPresence; expires: number };
 const HEARTBEAT = 2000;
@@ -70,7 +77,9 @@ export function attachRichTextPresence(
     const current = session.presenceBase;
     if (!current) return;
     const { anchor, head } = view.state.selection;
-    const local = { selection: document.activeElement === view.dom ? { anchor, head } : null, pointer };
+    const at = document.activeElement;
+    const writing = at === view.dom || (!!at && view.dom.contains(at) && !!options.writes?.(at));
+    const local = { selection: writing ? { anchor, head } : null, pointer };
     // A reply may be delayed after the writer accepted a prefix. Send the
     // positions on both possible bases, never the unsubmitted content.
     const mapping = session.pendingMapping;
@@ -127,7 +136,10 @@ export function attachRichTextPresence(
             to = Math.max(head, anchor);
           const node = view.state.doc.nodeAt(from);
           const atom = node?.isAtom && !node.isText && node.nodeSize === to - from && view.nodeDOM(from);
-          if (atom instanceof Element) {
+          const boxes = options.drawn?.(view, from, to);
+          if (boxes) {
+            for (const b of boxes) mark(peer, "selection", b.left, b.top, b.right - b.left, b.bottom - b.top);
+          } else if (atom instanceof Element) {
             const r = atom.getBoundingClientRect();
             mark(peer, "selection", r.left, r.top, r.width, r.height);
           } else {
@@ -150,8 +162,9 @@ export function attachRichTextPresence(
             }
           }
         }
-        const edge = view.coordsAtPos(head);
-        mark(peer, "caret", edge.left, edge.top, undefined, edge.bottom - edge.top);
+        const boxes = options.drawn?.(view, head, head);
+        const edge = boxes ? boxes[0] : view.coordsAtPos(head);
+        if (edge) mark(peer, "caret", edge.left, edge.top, undefined, edge.bottom - edge.top);
       }
       if (pointer) {
         const { pos, point } = pointer;
