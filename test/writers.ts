@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { type Node, Schema } from "prosemirror-model";
 import { EditorState, TextSelection, type Transaction } from "prosemirror-state";
 import type { Step } from "prosemirror-transform";
-import { liveKey, livePlugin, ownHistory, receive, undo } from "@paperboatlab/collab/rich-text";
+import { asideMeta, liveKey, livePlugin, ownHistory, receive, undo } from "@paperboatlab/collab/rich-text";
 
 export const schema = new Schema({
   nodes: {
@@ -42,6 +42,8 @@ export class Writer {
   state: EditorState;
   /** How often the window was told that words have no place. */
   lost = 0;
+  /** What Ctrl Z put aside for versions, as it couldn't put words back. */
+  readonly aside: Node[] = [];
   private readonly server: Server;
   constructor(server: Server, caret: number) {
     this.server = server;
@@ -55,6 +57,7 @@ export class Writer {
   /** The clock of this window, for what is one undo step: edits at one place with no rest between them. */
   private time = 0;
   readonly apply = (tr: Transaction) => {
+    this.aside.push(...((tr.getMeta(asideMeta) as Node[] | undefined) ?? []));
     this.state = this.state.apply(tr.setTime(this.time));
   };
   rest() {

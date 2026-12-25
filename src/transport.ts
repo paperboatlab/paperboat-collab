@@ -890,6 +890,11 @@ export abstract class Session<T> {
     this.put(got.tr);
     if (lost !== null) void this.keepAgain();
   }
+  /** Texts with words that Ctrl Z couldn't put back, each to be a version of its own. */
+  protected keepAside(texts: string[]) {
+    for (const text of texts) this.keeping.push({ text });
+    void this.keepAgain();
+  }
   private hold(text: string) {
     this.keeping.push({ text });
     this.after();

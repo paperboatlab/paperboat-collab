@@ -4,7 +4,7 @@ import { isHistoryTransaction } from "prosemirror-history";
 import { EditorState, Plugin, PluginKey, TextSelection, type Transaction } from "prosemirror-state";
 import { type Mappable, Mapping, ReplaceAroundStep, ReplaceStep, Step, Transform } from "prosemirror-transform";
 import type { EditorProps, EditorView } from "prosemirror-view";
-import { around, type Branch, type Item, historyOf, ownHistory, puts, sameMap } from "./history.js";
+import { around, asideMeta, type Branch, type Item, historyOf, ownHistory, puts, sameMap } from "./history.js";
 import { towards } from "./towards.js";
 import { mapRange, type Range } from "./presence.js";
 import { Session, snapshotWritten, type LiveOptions, type Theirs } from "./transport.js";
@@ -757,6 +757,8 @@ export class RichTextSession extends Session<Transaction> {
       }
     }
     if (outside && this.state.doc !== was) for (const f of [...this.watched]) f(this.text);
+    const aside = transactions.length ? (tr.getMeta(asideMeta) as Node[] | undefined) : undefined;
+    if (aside) this.keepAside(aside.map((doc) => this.codec.serialize(doc)));
     this.after();
   }
   protected put(tr: Transaction) {

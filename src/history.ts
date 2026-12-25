@@ -19,7 +19,7 @@ import {
   ReplaceAroundStep,
   ReplaceStep,
   type Step,
-  type StepMap,
+  StepMap,
   Transform,
 } from "prosemirror-transform";
 import { towards } from "./towards.js";
@@ -220,6 +220,55 @@ function runsAround(doc: Node, original: ReplaceAroundStep, maps: Mapping) {
   return { steps: [...behind.map(taken), middle, ...before.map(taken)], mirror: behind.length };
 }
 
+/** The whole of `original` done, where runsAround can't: another person's Enter has parted the piece, or their words
+ *  stand among ours. What stood around goes back with an empty place for the piece, and then into it goes all that is
+ *  theirs, in its order: their words before the piece, the piece as it is now, their words behind it. null: some of
+ *  that would find no place. */
+function wholeAround(tr: Transform, step: ReplaceAroundStep, original: ReplaceAroundStep, maps: Mapping): Back | null {
+  const { doc } = tr,
+    // with what came in right at its ends
+    gap = { from: maps.map(original.gapFrom, -1), to: maps.map(original.gapTo, 1) },
+    before = cameIn(doc, original.from, original.gapFrom, maps, { from: step.from, to: gap.from }, true),
+    behind = cameIn(doc, original.gapTo, original.to, maps, { from: gap.to, to: step.to }, true),
+    whole = new Transform(doc);
+  if (!before || !behind || gap.from < step.from || gap.to > step.to || gap.from > gap.to) return null;
+  if (whole.maybeStep(new ReplaceStep(step.from, step.to, original.slice)).failed) return null;
+  // The maps are shaped as those of `original` taken back, with the piece where it stands now: a place in there is
+  // found again through them.
+  const back = [
+      new StepMap([
+        step.from,
+        gap.from - step.from,
+        original.insert,
+        gap.to,
+        step.to - gap.to,
+        original.slice.size - original.insert,
+      ]),
+    ],
+    theirs = [...before, gap, ...behind];
+  let at = step.from + original.insert;
+  for (const range of theirs) {
+    const piece = doc.slice(range.from, range.to),
+      was = whole.doc.content.size;
+    whole.replace(at, at, piece);
+    // ProseMirror leaves out, or adds, what it must to make a piece fit: it has to go in as it is
+    if (whole.doc.content.size !== was + piece.size) return null;
+    const map = whole.mapping.maps[whole.mapping.maps.length - 1];
+    if (range !== gap && piece.size) back.push(map);
+    at += piece.size;
+  }
+  try {
+    whole.doc.check(); // what stood around can be left empty, with the piece taken out by another
+  } catch {
+    return null;
+  }
+  const again = new Transform(doc);
+  towards(again, doc, whole.doc, 0);
+  if (!again.doc.eq(whole.doc)) return null;
+  for (const s of again.steps) tr.step(s);
+  return { maps: back, mirror: 0 };
+}
+
 /** The maps of a step taken back, the way its neighbours in the history count, and which of them puts back what the step
  *  took out: a place in there is found again through that one. */
 type Back = { maps: StepMap[]; mirror: number };
@@ -238,7 +287,8 @@ export function around(tr: Transform, step: Step, original: Step, maps: Mapping,
   if (step instanceof ReplaceAroundStep && original instanceof ReplaceAroundStep) {
     if (exact) {
       const runs = runsAround(tr.doc, original, maps);
-      return runs && all(tr, runs.steps) && { maps: runs.steps.map((s) => s.getMap()), mirror: runs.mirror };
+      if (runs && all(tr, runs.steps)) return { maps: runs.steps.map((s) => s.getMap()), mirror: runs.mirror };
+      return wholeAround(tr, step, original, maps);
     }
     const { from, gapFrom, gapTo, to } = step;
     if (
@@ -329,6 +379,36 @@ const plainly = (tr: Transform, step: Step): Back | null =>
 /** Whether the note is edited live: every change has its exact map then, and each step of it is one of the history. */
 const isLive = (state: EditorState) => state.plugins.some((p) => p.spec.historyPreserveItems);
 
+/** A transaction's meta: documents to keep as versions, each with words that Ctrl Z couldn't put back. */
+export const asideMeta = "paperboatAside";
+
+/** How many letters and pictures `content` has. */
+function wordsIn(content: Fragment | Node): number {
+  let n = 0;
+  content.descendants((node) => {
+    if (node.isLeaf) n += node.text?.length ?? 1;
+  });
+  return n;
+}
+
+/** What a step would have put in at `at`, after the first `after` steps of the undo. */
+type Missing = { slice: Slice; at: number; after: number };
+
+/** `tr`'s document with what is `missing` from it put in: each where it would have gone, or at the end of the note where
+ *  it doesn't go in whole there. */
+function withMissing(tr: Transform, missing: Missing[]): Node {
+  const places = missing.map((m) => ({ slice: m.slice, at: tr.mapping.slice(m.after).map(m.at, -1) }));
+  let doc = tr.doc;
+  for (const { slice, at } of places.sort((a, b) => b.at - a.at)) {
+    const there = new Transform(doc).replace(at, at, slice).doc;
+    doc =
+      wordsIn(there) === wordsIn(doc) + wordsIn(slice.content)
+        ? there
+        : new Transform(doc).insert(doc.content.size, slice.content).doc;
+  }
+  return doc;
+}
+
 /** The newest change of `branch` taken back, as prosemirror-history's popEvent does it when others' changes are kept.
  *  A change may put something back and take something away: a block moved goes back to its old place and leaves the new
  *  one. With nowhere to put it back, taking it away would lose it, so then all of the change stays. */
@@ -345,7 +425,9 @@ function pop(branch: Branch, state: EditorState) {
   const Bare = items.get(end).constructor, // an item with a map only
     before: Item[] = [],
     after: Item[] = [];
-  let stays = false;
+  let stays = false,
+    words = false;
+  const missing: Missing[] = [];
   for (let i = items.length - 1; i >= end; i--) {
     const item = items.get(i);
     if (!item.step) {
@@ -356,8 +438,14 @@ function pop(branch: Branch, state: EditorState) {
     before.push(new Bare(item.map));
     const since = maps.slice(mapFrom),
       step = item.step.map(since),
-      done = step && around(tr, step, item.step, since, exact);
-    if (!done && puts(item.step)) stays = true;
+      done = step && around(tr, step, item.step, since, exact),
+      slice = item.step instanceof ReplaceStep || item.step instanceof ReplaceAroundStep ? item.step.slice : null;
+    words ||= !!slice && wordsIn(slice.content) > 0;
+    if (!done && puts(item.step)) {
+      stays = true;
+      const { from } = item.step as ReplaceStep | ReplaceAroundStep;
+      if (slice) missing.push({ slice, at: since.map(from, -1), after: tr.steps.length });
+    }
     mapFrom--;
     done?.maps.forEach((map, n) => {
       const mirrors = n === done.mirror;
@@ -369,8 +457,10 @@ function pop(branch: Branch, state: EditorState) {
   if (!selection) throw new Error("Missing history selection");
   const left = (more: Item[]) => new branch.constructor(items.slice(0, end).append(more), branch.eventCount - 1);
   before.reverse();
-  if (stays) return { tr: state.tr, selection: state.selection.getBookmark(), left: left(before) };
-  return { tr, selection, left: left(before.concat(after)) };
+  if (!stays) return { tr, selection, left: left(before.concat(after)) };
+  // All of it stays in the note. Words it would have put back are kept in a version, as near to their places as can be.
+  const aside = words ? withMissing(tr, missing) : undefined;
+  return { tr: state.tr, selection: state.selection.getBookmark(), left: left(before), aside };
 }
 
 /** Where a change stands: the end of its first one, as prosemirror-history has it. */
@@ -396,14 +486,19 @@ const command =
     if (!dispatch) return true;
     if (!othersSince(from)) return (isRedo ? plainRedo : plainUndo)(state, dispatch, view);
     let popped = pop(from, state);
+    const aside = popped.aside ? [popped.aside] : [];
     // nothing of it is left to take back: the one before it
-    while (!popped.tr.docChanged && popped.left.eventCount) popped = pop(popped.left, state);
+    while (!popped.tr.docChanged && popped.left.eventCount) {
+      popped = pop(popped.left, state);
+      if (popped.aside) aside.push(popped.aside);
+    }
     const { tr, left, selection } = popped,
       other = isRedo ? h.hist.done : h.hist.undone,
       added = tr.docChanged
         ? other.addTransform(tr, placeOf(state, tr).getBookmark(), h.plugin.spec.config, isLive(state))
         : other,
       historyState = new h.hist.constructor(isRedo ? added : left, isRedo ? left : added, null, 0, -1);
+    if (aside.length) (tr as Transaction).setMeta(asideMeta, aside);
     dispatch(
       (tr.setSelection(selection.resolve(tr.doc)) as Transaction)
         .setMeta(h.key, { redo: isRedo, historyState })
