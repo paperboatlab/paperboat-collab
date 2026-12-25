@@ -248,6 +248,10 @@ export function around(tr: Transform, step: Step, original: Step, maps: Mapping,
       return null;
   }
   if (!(step instanceof ReplaceStep && original instanceof ReplaceStep)) return plainly(tr, step);
+  // Another person has taken out all that was there. What was there before still goes back where it stood: without it
+  // the words that an undo has just brought back would be gone for good.
+  if (exact && original.from < original.to && !ours(original.from, original.to, maps).length)
+    return step.slice.size ? plainly(tr, new ReplaceStep(step.from, step.from, step.slice)) : { maps: [], mirror: 0 };
   const { doc } = tr,
     range: Range = { from: step.from, to: step.to },
     holes = cameIn(doc, original.from, original.to, maps, range, exact),
@@ -298,10 +302,10 @@ export function around(tr: Transform, step: Step, original: Step, maps: Mapping,
   }
   // the first nearest: the others go between, the last first
   for (const b of others.flatMap((p) => p.blocks).reverse()) if (!putBlock(whole, at, b)) return null;
-  const ours = new Transform(doc);
-  towards(ours, doc, whole.doc, 0);
-  if (!ours.doc.eq(whole.doc)) return null;
-  for (const s of ours.steps) tr.step(s);
+  const again = new Transform(doc);
+  towards(again, doc, whole.doc, 0);
+  if (!again.doc.eq(whole.doc)) return null;
+  for (const s of again.steps) tr.step(s);
   return { maps: [...whole.mapping.maps], mirror: 0 };
 }
 /** `step`, which would make one line of `$from`'s and `$to`'s, done but for that: the two stay two. */

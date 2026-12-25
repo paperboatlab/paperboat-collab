@@ -5,7 +5,11 @@
 //   UNDO_SEED=17 node --test test/undo.test.ts
 import assert from "node:assert/strict";
 import test from "node:test";
+import { type Node, Schema } from "prosemirror-model";
+import { liftTarget } from "prosemirror-transform";
+import { undo } from "@paperboatlab/collab/rich-text";
 import { type Act, type Kind, made, smallest, wrong } from "./rounds.ts";
+import { note, schema, Server, Writer } from "./writers.ts";
 
 /** The smallest rounds that have gone wrong. */
 const found: [name: string, kind: Kind, acts: Act[]][] = [
@@ -94,6 +98,124 @@ const found: [name: string, kind: Kind, acts: Act[]][] = [
   ],
 ];
 for (const [name, kind, acts] of found) test(name, () => assert.equal(wrong(acts, kind, true), undefined));
+
+/** Two windows on `doc`, and what their person and the other one do in them. */
+function two(doc: Node) {
+  const server = new Server(doc),
+    ada = new Writer(server, 1),
+    bob = new Writer(server, 1);
+  return { server, ada, bob, undo: () => undo(ada.state, ada.apply) };
+}
+
+const illustrated = new Schema({
+  nodes: {
+    doc: { content: "block+" },
+    paragraph: { group: "block", content: "inline*" },
+    image: { group: "inline", inline: true },
+    text: { group: "inline" },
+  },
+});
+const typedOver: [what: string, doc: Node, from: number, to: number][] = [
+  ["three paragraphs", note("alpha", "beta", "gamma", "delta"), 1, 19],
+  [
+    "a picture",
+    illustrated.node("doc", null, [
+      illustrated.node("paragraph", null, [
+        illustrated.text("see "),
+        illustrated.node("image"),
+        illustrated.text(" here"),
+      ]),
+    ]),
+    5,
+    6,
+  ],
+  ["a word", note("see PIC here"), 5, 8],
+];
+for (const [what, doc, from, to] of typedOver)
+  for (const sent of [false, true])
+    test(`${what} typed over comes back with Ctrl Z and stays, when another person takes out the letter ${sent ? "first" : "before the undo is sent"}`, () => {
+      const { server, ada, bob, undo } = two(doc);
+      ada.select(from, to);
+      ada.type("x");
+      ada.send();
+      bob.read();
+      if (!sent) undo();
+      bob.apply(bob.state.tr.delete(from, from + 1));
+      bob.send();
+      ada.read();
+      if (sent) undo();
+      ada.send();
+      assert.equal(server.doc.toString(), doc.toString());
+      assert.equal(ada.state.doc.toString(), doc.toString());
+      assert.equal(ada.lost, 0);
+    });
+
+for (const earlier of ["nothing", "a sent letter", "a letter still to be sent"])
+  test(`a moved line whose old place couldn't be taken away stays through Ctrl Z, after ${earlier}`, () => {
+    const paragraph = (t: string) => schema.node("paragraph", null, schema.text(t)),
+      { server, ada, bob, undo } = two(
+        schema.node("doc", null, [
+          paragraph("top"),
+          schema.node("quote", null, [paragraph("one"), paragraph("two")]),
+          paragraph("end"),
+        ]),
+      );
+    const lines = (doc: Node, line: string) => {
+      const at: number[] = [];
+      doc.descendants((node, pos) => {
+        if (node.type === schema.nodes.paragraph && node.textContent === line) at.push(pos);
+      });
+      return at;
+    };
+    if (earlier !== "nothing") {
+      ada.select(lines(ada.state.doc, "end")[0] + 4);
+      ada.type("X");
+      if (earlier === "a sent letter") ada.send();
+      bob.read();
+      ada.rest();
+    }
+    // the move: "two" goes out of the quote to the top
+    const [at] = lines(ada.state.doc, "two"),
+      line = ada.state.doc.child(1).child(1),
+      { tr } = ada.state;
+    ada.apply(tr.delete(at, at + line.nodeSize).insert(0, line));
+    // the other person lifts "one" out meanwhile, and then the quote can't be left empty: "two" stands there twice
+    const range = bob.state.doc.resolve(lines(bob.state.doc, "one")[0] + 1).blockRange();
+    assert.ok(range);
+    bob.apply(bob.state.tr.lift(range, liftTarget(range) ?? 0));
+    bob.send();
+    ada.send();
+    bob.read();
+    const old = lines(bob.state.doc, "two")[1];
+    bob.apply(bob.state.tr.delete(old, old + line.nodeSize));
+    bob.send();
+    ada.read();
+    for (let i = 0; i < 3; i++) undo();
+    ada.send();
+    assert.equal(lines(server.doc, "two").length, 1);
+    assert.equal(server.doc.textContent.includes("X"), false);
+  });
+
+test("a change that comes in walks no list once for each step still to be sent", () => {
+  const { ada, bob } = two(note("a", "b"));
+  for (let i = 0; i < 500; i++) ada.type("x");
+  bob.select(bob.state.doc.content.size - 1);
+  bob.type("y");
+  bob.send();
+  // copies of a list walk through it, and a queue this long would copy one 500 times over
+  const walk = Array.prototype[Symbol.iterator];
+  let walked = 0;
+  Array.prototype[Symbol.iterator] = function <T>(this: T[]) {
+    walked += this.length;
+    return walk.call(this) as ArrayIterator<T>;
+  };
+  try {
+    ada.read();
+  } finally {
+    Array.prototype[Symbol.iterator] = walk;
+  }
+  assert.ok(walked < 50_000, `${walked} items walked`);
+});
 
 const { UNDO_ROUNDS, UNDO_SEED, UNDO_FAILURES = 1 } = process.env;
 for (const [kind, few] of [

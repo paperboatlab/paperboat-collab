@@ -12,9 +12,10 @@ export type { Theirs } from "./transport.js";
 export { towards } from "./towards.js";
 export * from "./history.js";
 
-/** A step made here that the server hasn't taken yet, and the step that takes it back. `undo`: an undo or a redo made it.
- *  `goesOn`: it typed on from the last letter typed here, or from a word that stood there. */
-export type Unconfirmed = { step: Step; inverted: Step; undo?: boolean; goesOn?: "typing" | "word" };
+/** A step made here that the server hasn't taken yet, and the step that takes it back. `first`: the first one of its
+ *  change. `undo`: an undo or a redo made it. `goesOn`: it typed on from the last letter typed here, or from a word that
+ *  stood there. */
+export type Unconfirmed = { step: Step; inverted: Step; first?: boolean; undo?: boolean; goesOn?: "typing" | "word" };
 
 /** Map a peer's range in the same coordinate system as the transaction. What came in the place of selected words isn't
  *  selected. */
@@ -184,14 +185,19 @@ function again(
     rebased: Unconfirmed[] = [],
     // The steps that take a place out, each with the one that puts it in again: a step taken back with the one it went on
     // again as, and an undo with what it takes back, both as they were taken back and as they went on again. Mapping
-    // looks at the first pair that a step is in.
-    pairs: number[] = [],
-    undos: number[] = [],
-    mappingFrom = (from: number) => new Mapping(maps, [...undos, ...pairs], from, maps.length);
-  let lost = false;
+    // looks at the first pair that a step is in, so those of an undo stand in front. One list for all: a long queue
+    // would be slow with a copy for each step.
+    mirrors: number[] = [],
+    mappingFrom = (from: number) => new Mapping(maps, mirrors, from, maps.length);
+  let lost = false,
+    first = false; // the next step that goes on is the first of its change
+  const goOn = (step: Unconfirmed) => {
+    rebased.push({ ...step, first });
+    first = false;
+  };
   const wentOn = (from: number, k: number) => {
     for (let i = from; i < tr.steps.length; i++)
-      rebased.push({ step: tr.steps[i], inverted: tr.steps[i].invert(tr.docs[i]), undo: mine[k].undo });
+      goOn({ step: tr.steps[i], inverted: tr.steps[i].invert(tr.docs[i]), undo: mine[k].undo });
   };
   for (let k = 0; k < n; k++) {
     // step k was made on the note as it was after the first k steps: from there, all that came after them in this
@@ -200,6 +206,7 @@ function again(
       here = () => mappingFrom(n - k),
       from = tr.steps.length,
       on: Went = { from, to: from };
+    first ||= !!mine[k].first;
     let mapping = here(),
       { goesOn } = mine[k],
       step: Step | null | undefined,
@@ -228,13 +235,13 @@ function again(
             mirror = back(inverse, mappingFrom(i + 1));
           if (mirror === false) lost ||= puts(inverse);
           if (typeof mirror !== "number") continue;
-          undos.unshift(i, mirror);
+          mirrors.unshift(i, mirror);
           if (i === went[which].mirror) on.mirror = mirror;
         }
       wentOn(from, k);
       on.to = tr.steps.length;
-      if (which !== undefined) pairs.push(n - 1 - k, n - 1 - which);
-      else if (on.mirror !== undefined) pairs.push(n - 1 - k, on.mirror);
+      if (which !== undefined) mirrors.push(n - 1 - k, n - 1 - which);
+      else if (on.mirror !== undefined) mirrors.push(n - 1 - k, on.mirror);
       continue;
     }
     if (original instanceof ReplaceStep && original.from === original.to) {
@@ -272,7 +279,7 @@ function again(
           lost = true;
           continue;
         }
-        rebased.push({ step: apart, inverted: apart.invert(tr.docs[from]), goesOn });
+        goOn({ step: apart, inverted: apart.invert(tr.docs[from]), goesOn });
         on.space = from;
         on.to = tr.steps.length;
         mapping = here();
@@ -286,8 +293,8 @@ function again(
     }
     on.mirror = tr.steps.length - 1;
     on.to = tr.steps.length;
-    pairs.push(n - 1 - k, on.mirror);
-    rebased.push({ step, inverted: step.invert(tr.docs[on.mirror]), undo, goesOn });
+    mirrors.push(n - 1 - k, on.mirror);
+    goOn({ step, inverted: step.invert(tr.docs[on.mirror]), undo, goesOn });
   }
   // Follow the caret through each step that went out and back in, even if a different
   // step needs recovery. Without the pairs, a whole pending run maps to its end.
@@ -295,8 +302,10 @@ function again(
   const typing = follow(state, tr, mapping);
   if (lost && state.selection.empty && mapping.mapResult(state.selection.head, -1).deleted)
     tr.setMeta("liveLostCaret", true);
-  if (source === "kept") resetHistory(state, tr, server, rebased);
-  else settle(state, tr, mine, went, mapping);
+  const stays = inPart(mine, undone, went);
+  // the steps of a new list are one step of Ctrl Z, which then takes nothing back
+  if (source === "kept") resetHistory(state, tr, server, stays.size ? [] : rebased);
+  else settle(state, tr, mine, went, stays, mapping);
   return { rebased, typing, lost: lost ? options(state).serialize(state.doc) : null };
 }
 
@@ -304,6 +313,33 @@ function again(
  *  that takes out what the step did, and puts in what it did. `space`: a space put back in front of it, which none took
  *  back. */
 type Went = { from: number; to: number; mirror?: number; space?: number };
+
+/** Whether a step took words or pictures out. */
+function tookWords({ inverted }: Unconfirmed): boolean {
+  let found = false;
+  if (inverted instanceof ReplaceStep || inverted instanceof ReplaceAroundStep)
+    inverted.slice.content.descendants((node) => {
+      if (node.isLeaf) found = true;
+      return !found;
+    });
+  return found;
+}
+
+/** Which of `mine` are of a change that found no place in part, where the part was to take words out: a line moved, say,
+ *  whose old place stayed. What such a change put in can be the only copy of those words later, so none of it is taken
+ *  back. What an undo takes out is what its change put in, and there is nothing to say where that has gone already. */
+function inPart(mine: Unconfirmed[], undone: (number | undefined)[], went: Went[]): Set<number> {
+  const out = new Set<number>();
+  let from = 0,
+    part = false;
+  mine.forEach((step, k) => {
+    part ||= undone[k] === undefined && went[k].from === went[k].to && tookWords(step);
+    if (k + 1 < mine.length && !mine[k + 1].first) return;
+    for (; from <= k; from++) if (part) out.add(from);
+    part = false;
+  });
+  return out;
+}
 
 /** How many of `mine`, the last ones, `branch` has an item of its own for. */
 function has({ items }: Branch, mine: Unconfirmed[]): number {
@@ -342,14 +378,21 @@ function undoneBy(state: EditorState, mine: Unconfirmed[]): (number | undefined)
 }
 
 /** The history follows the note, so that Ctrl Z still takes back what was typed here, and only that. */
-function settle(state: EditorState, tr: Transaction, mine: Unconfirmed[], went: Went[], mapping: Mapping) {
+function settle(
+  state: EditorState,
+  tr: Transaction,
+  mine: Unconfirmed[],
+  went: Went[],
+  stays: Set<number>,
+  mapping: Mapping,
+) {
   const h = historyOf(state);
   if (!h) return;
   const { done, undone, prevRanges, prevTime, prevComposition } = h.hist;
   tr.setMeta(h.key, {
     historyState: new h.hist.constructor(
-      movedOn(done, tr, mine, went, mapping),
-      movedOn(undone, tr, mine, went, mapping),
+      movedOn(done, tr, mine, went, stays, mapping),
+      movedOn(undone, tr, mine, went, stays, mapping),
       prevRanges && moved(prevRanges, tr.mapping),
       prevTime,
       prevComposition,
@@ -360,9 +403,17 @@ function settle(state: EditorState, tr: Transaction, mine: Unconfirmed[], went: 
 /**
  * `branch` over `tr`, which took `mine` back, has the others' steps, and put `mine` on again. The items of `mine` at the
  * end of the list are replaced by what they went on as, so that each step of the list takes back what its change does
- * now. Those of `mine` that the list has no item for go between its steps, once as taken back and once as put on again.
+ * now. Those of `mine` that the list has no item for go between its steps, once as taken back and once as put on again,
+ * and so do those in `stays`, which are not to be taken back any more.
  */
-function movedOn(branch: Branch, tr: Transform, mine: Unconfirmed[], went: Went[], mapping: Mapping): Branch {
+function movedOn(
+  branch: Branch,
+  tr: Transform,
+  mine: Unconfirmed[],
+  went: Went[],
+  stays: Set<number>,
+  mapping: Mapping,
+): Branch {
   const own = has(branch, mine),
     { length } = branch.items;
   if (!branch.eventCount && !own) return new branch.constructor(branch.items.slice(0, 0), 0);
@@ -373,15 +424,16 @@ function movedOn(branch: Branch, tr: Transform, mine: Unconfirmed[], went: Went[
     items = maps.slice(own, went[0]?.from).map((map) => new Of(map)),
     // the place in the list of each step that went on again
     at = new Map<number | undefined, number>();
-  // the steps of the list before those
   let count = branch.eventCount,
     selection: Item["selection"];
-  for (let i = start; i < length; i++) if (branch.items.get(i).selection) count--;
   for (let k = 0; k < n; k++) {
     const place = length - n + k,
       old = place < start ? undefined : branch.items.get(place),
       { from, to, mirror, space } = went[k];
-    if (old?.selection) selection = old.selection.map(mapping.slice(n - k, from));
+    if (old?.selection) {
+      selection = old.selection.map(mapping.slice(n - k, from));
+      count--;
+    }
     for (let i = from; i < to; i++) {
       at.set(i, start + items.length);
       let pair: number | undefined;
@@ -391,7 +443,7 @@ function movedOn(branch: Branch, tr: Transform, mine: Unconfirmed[], went: Went[
         pair = was < start ? was : at.get(went[was - length + n].mirror);
       }
       const offset = pair === undefined ? undefined : start + items.length - pair;
-      if (!old?.step || i === space) {
+      if (!old?.step || i === space || stays.has(k)) {
         items.push(new Of(maps[i], undefined, undefined, offset));
         continue;
       }
@@ -399,9 +451,6 @@ function movedOn(branch: Branch, tr: Transform, mine: Unconfirmed[], went: Went[
       if (selection) count++;
       selection = undefined;
     }
-    // A step whose first part found no place is one with the step before it, where there is one: taken back on its own,
-    // what is left of it can hold the only copy of words that the step before moved.
-    if (count) selection = undefined;
   }
   return new branch.constructor(branch.items.slice(0, start).append(items), count);
 }
@@ -589,7 +638,7 @@ export function livePlugin(codec: RichTextOptions): Plugin<LiveState> {
           unconfirmed: live.unconfirmed.concat(
             tr.steps.map((step, i) => {
               const inverted = step.invert(tr.docs[i]);
-              return { step, inverted, undo: isHistoryTransaction(tr), goesOn: goesOn[i] };
+              return { step, inverted, first: !i, undo: isHistoryTransaction(tr), goesOn: goesOn[i] };
             }),
           ),
         };
