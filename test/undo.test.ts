@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { type Node, Schema } from "prosemirror-model";
 import { liftTarget } from "prosemirror-transform";
-import { undo } from "@paperboatlab/collab/rich-text";
+import { moveMeta, redo, undo } from "@paperboatlab/collab/rich-text";
 import { type Act, type Kind, made, smallest, wrong } from "./rounds.ts";
 import { note, schema, Server, Writer } from "./writers.ts";
 
@@ -96,6 +96,57 @@ const found: [name: string, kind: Kind, acts: Act[]][] = [
       ["bob", "paste", 0, 1],
     ],
   ],
+  [
+    "a paste over what one dragged, where another has dragged a letter off, takes no line between",
+    "edits",
+    [
+      ["bob", "type", 0, 2],
+      ["bob", "send"],
+      ["ada", "read"],
+      ["bob", "drag", 4],
+      ["ada", "drag", 2, 2, 43],
+      ["ada", "paste", 42, 1],
+    ],
+  ],
+  [
+    "a paste over one's own words takes nothing that was dragged in beside them",
+    "edits",
+    [
+      ["bob", "type"],
+      ["bob", "send"],
+      ["ada", "read"],
+      ["ada", "paste"],
+      ["ada", "cut", 6, 3],
+      ["ada", "drag", 3, 2, 44],
+      ["ada", "paste", 0, 4],
+      ["bob", "drag", 42, 1],
+    ],
+  ],
+  [
+    "Ctrl Z takes back a paste made before a drag that found no place",
+    "adds",
+    [
+      ["ada", "drag", 12, 3, 24],
+      ["ada", "rest"],
+      ["ada", "paste", 21, 1],
+      ["ada", "send"],
+      ["ada", "drag", 20, 1],
+      ["bob", "paste", 13, 0, 1],
+      ["ada", "undo"],
+    ],
+  ],
+  [
+    "Ctrl Z of a paste that another person has dragged a word of to the front takes none of what they typed",
+    "edits",
+    [
+      ["ada", "paste"],
+      ["ada", "send"],
+      ["ada", "undo"],
+      ["bob", "send"],
+      ["bob", "drag", 1, 1],
+      ["bob", "type", 3, 0, 1],
+    ],
+  ],
 ];
 for (const [name, kind, acts] of found) test(name, () => assert.equal(wrong(acts, kind, true), undefined));
 
@@ -150,23 +201,41 @@ for (const [what, doc, from, to] of typedOver)
       assert.equal(ada.lost, 0);
     });
 
+/** A note with a quote of two lines between two others, and where its lines stand. */
+const quoted = () => {
+  const paragraph = (t: string) => schema.node("paragraph", null, schema.text(t)),
+    writers = two(
+      schema.node("doc", null, [
+        paragraph("top"),
+        schema.node("quote", null, [paragraph("one"), paragraph("two")]),
+        paragraph("end"),
+      ]),
+    );
+  const lines = (doc: Node, line: string) => {
+    const at: number[] = [];
+    doc.descendants((node, pos) => {
+      if (node.type === schema.nodes.paragraph && node.textContent === line) at.push(pos);
+    });
+    return at;
+  };
+  // the second line of the quote goes to the top, as by its handle
+  const moveUp = () => {
+    const { apply, state } = writers.ada,
+      [at] = lines(state.doc, "two"),
+      line = state.doc.child(1).child(1);
+    apply(
+      state.tr
+        .delete(at, at + line.nodeSize)
+        .insert(0, line)
+        .setMeta(moveMeta, true),
+    );
+  };
+  return { ...writers, lines, moveUp };
+};
+
 for (const earlier of ["nothing", "a sent letter", "a letter still to be sent"])
-  test(`a moved line whose old place couldn't be taken away stays through Ctrl Z, after ${earlier}`, () => {
-    const paragraph = (t: string) => schema.node("paragraph", null, schema.text(t)),
-      { server, ada, bob, undo } = two(
-        schema.node("doc", null, [
-          paragraph("top"),
-          schema.node("quote", null, [paragraph("one"), paragraph("two")]),
-          paragraph("end"),
-        ]),
-      );
-    const lines = (doc: Node, line: string) => {
-      const at: number[] = [];
-      doc.descendants((node, pos) => {
-        if (node.type === schema.nodes.paragraph && node.textContent === line) at.push(pos);
-      });
-      return at;
-    };
+  test(`a move whose line can't be taken from its old place doesn't go in, after ${earlier}`, () => {
+    const { server, ada, bob, undo, lines, moveUp } = quoted();
     if (earlier !== "nothing") {
       ada.select(lines(ada.state.doc, "end")[0] + 4);
       ada.type("X");
@@ -174,27 +243,40 @@ for (const earlier of ["nothing", "a sent letter", "a letter still to be sent"])
       bob.read();
       ada.rest();
     }
-    // the move: "two" goes out of the quote to the top
-    const [at] = lines(ada.state.doc, "two"),
-      line = ada.state.doc.child(1).child(1),
-      { tr } = ada.state;
-    ada.apply(tr.delete(at, at + line.nodeSize).insert(0, line));
-    // the other person lifts "one" out meanwhile, and then the quote can't be left empty: "two" stands there twice
+    moveUp();
+    // the other person lifts "one" out meanwhile, and then the quote can't be left empty
     const range = bob.state.doc.resolve(lines(bob.state.doc, "one")[0] + 1).blockRange();
     assert.ok(range);
     bob.apply(bob.state.tr.lift(range, liftTarget(range) ?? 0));
     bob.send();
-    ada.send();
-    bob.read();
-    const old = lines(bob.state.doc, "two")[1];
-    bob.apply(bob.state.tr.delete(old, old + line.nodeSize));
-    bob.send();
     ada.read();
+    assert.equal(lines(ada.state.doc, "two").length, 1);
+    assert.equal(ada.lost, 1);
     for (let i = 0; i < 3; i++) undo();
     ada.send();
     assert.equal(lines(server.doc, "two").length, 1);
     assert.equal(server.doc.textContent.includes("X"), false);
   });
+
+test("a Ctrl Z of a move that can't take the line from its new place keeps both", () => {
+  const { server, ada, bob, undo, lines, moveUp } = quoted();
+  moveUp();
+  ada.send();
+  bob.read();
+  undo();
+  // the other person puts the moved line in a quote of its own meanwhile: that quote can't be left empty
+  const range = bob.state.doc.resolve(1).blockRange();
+  assert.ok(range);
+  bob.apply(bob.state.tr.wrap(range, [{ type: schema.nodes.quote }]));
+  bob.send();
+  ada.read();
+  assert.equal(lines(ada.state.doc, "two").length, 2);
+  redo(ada.state, ada.apply);
+  assert.equal(lines(ada.state.doc, "two").length, 2);
+  undo();
+  ada.send();
+  assert.equal(lines(server.doc, "two").length, 2);
+});
 
 test("a change that comes in walks no list once for each step still to be sent", () => {
   const { ada, bob } = two(note("a", "b"));
@@ -220,6 +302,7 @@ test("a change that comes in walks no list once for each step still to be sent",
 const { UNDO_ROUNDS, UNDO_SEED, UNDO_FAILURES = 1 } = process.env;
 for (const [kind, few] of [
   ["adds", 800],
+  ["moves", 800],
   ["quoted", 200],
   ["edits", 200],
 ] as const) {
