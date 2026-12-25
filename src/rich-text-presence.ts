@@ -24,6 +24,9 @@ export type RichTextPresenceOptions = {
   /** Where the text from `from` to `to` (a caret: both the same) is on the screen, when a node view draws it as something
    *  else than text: in viewport pixels, none when it can't be seen. Undefined: it is text. */
   drawn?: (view: EditorView, from: number, to: number) => readonly Box[] | undefined;
+  /** Told where the others' selections are in the document, each time one of them or the document has changed: a change
+   *  that can be made in more than one way (a block moved past another) can leave alone what somebody writes in. */
+  others?: (view: EditorView, selections: readonly { anchor: number; head: number }[]) => void;
 };
 type Box = { left: number; top: number; right: number; bottom: number };
 
@@ -108,6 +111,12 @@ export function attachRichTextPresence(
     );
   }
 
+  function tell() {
+    options.others?.(
+      view,
+      [...peers.values()].flatMap((peer) => peer.value.selection ?? []),
+    );
+  }
   function draw() {
     frame = 0;
     layer.replaceChildren();
@@ -183,6 +192,11 @@ export function attachRichTextPresence(
     }
     render?.(points);
   }
+  /** Somebody came, went or moved. */
+  function changed() {
+    tell();
+    repaint();
+  }
   function repaint() {
     if (!frame) frame = requestAnimationFrame(draw);
   }
@@ -190,6 +204,7 @@ export function attachRichTextPresence(
     sent = "";
     render?.([]);
     peers.clear();
+    tell();
     layer.replaceChildren();
   }
   const unlisten = socket.listenPresence((e) => {
@@ -209,7 +224,7 @@ export function attachRichTextPresence(
       return;
     if (e.value === null) {
       peers.delete(e.by);
-      repaint();
+      changed();
       return;
     }
     if (e.version !== current.version || typeof e.name !== "string" || typeof e.color !== "number") return;
@@ -219,7 +234,7 @@ export function attachRichTextPresence(
     const local = remap(value, mapping);
     if (!textPresence(local, view.state.doc.content.size)) return;
     peers.set(e.by, { name: e.name, color: e.color, value: local, expires: performance.now() + EXPIRY });
-    repaint();
+    changed();
   });
   const unobserve = session.observe((changes) => {
     const current = session.presenceBase;
@@ -237,7 +252,7 @@ export function attachRichTextPresence(
       }
     }
     schedule();
-    if (peers.size) repaint();
+    if (peers.size) changed();
   });
   const move = (e: MouseEvent) => {
     pointer = pointerAt(view, e, options);
@@ -262,7 +277,7 @@ export function attachRichTextPresence(
     for (const [id, p] of peers)
       if (p.expires <= performance.now()) {
         peers.delete(id);
-        repaint();
+        changed();
       }
   }, 500);
   schedule();
@@ -277,6 +292,8 @@ export function attachRichTextPresence(
     clearTimeout(timer);
     cancelAnimationFrame(frame);
     render?.([]);
+    peers.clear();
+    tell();
     layer.remove();
   };
 }

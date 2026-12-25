@@ -1,5 +1,5 @@
 // A person who writes in a field inside the editor (a card made of a block's text) is seen where they write. The page here
-// is the least that the overlay asks of one.
+// is the least that the overlay asks of one. And an app hears where the others are.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -91,6 +91,10 @@ function page(options: Partial<RichTextPresenceOptions> = {}) {
     { color: () => "red", ...options },
   );
   return {
+    /** Somebody else's window goes. */
+    async gone() {
+      hear({ ...base, type: "live-presence", by: "b", name: "Anna", color: 0, value: null });
+    },
     field,
     language,
     elsewhere,
@@ -136,4 +140,15 @@ test("a peer's caret and selection stand where the app has drawn the text", asyn
   ]);
   assert.deepEqual(await p.peer(2, 2), [["peer-caret", "2px", undefined]], "text that is drawn as text");
   assert.deepEqual(await p.peer(6, 6), [], "text that is not on the screen");
+});
+
+test("the app is told where the others' selections are, and when they go", async () => {
+  const told: unknown[] = [];
+  const p = page({ drawn: () => [], others: (_, selections) => told.push(selections) });
+  await p.peer(2, 5);
+  await p.peer(6, 6);
+  await p.gone();
+  assert.deepEqual(told, [[{ anchor: 2, head: 5 }], [{ anchor: 6, head: 6 }], []]);
+  off();
+  assert.deepEqual(told.at(-1), []);
 });
