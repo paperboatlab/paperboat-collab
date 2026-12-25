@@ -50,17 +50,18 @@ async function both(t: TestContext, at: ReturnType<typeof folders>) {
       });
     },
   });
-  t.after(() => door.close());
   const share = await findShare(at.runtimeDir, at.root);
   assert.ok(share);
   const app = http.createServer((req, res) => passOn(share, `/malachite${req.url}`, req, res));
   app.on("upgrade", (req, socket, head) => passUpgrade(share, `/malachite${req.url}`, req, socket, head));
   await new Promise<void>((ok) => app.listen(0, "127.0.0.1", ok));
   t.after(() => {
+    door.close();
+    for (const ws of sockets.clients) ws.terminate();
     app.closeAllConnections();
     app.close();
   });
-  return { door, share, asked, url: `http://127.0.0.1:${(app.address() as AddressInfo).port}` };
+  return { door, sockets, share, asked, url: `http://127.0.0.1:${(app.address() as AddressInfo).port}` };
 }
 
 test("an app finds the share of its own folder, also by a link to it, and no other", async (t) => {
@@ -115,7 +116,7 @@ test("a stream comes event by event, and ends on both sides when the page goes",
 });
 
 test("a WebSocket goes on both ways; one the share refuses is refused", async (t) => {
-  const { url, door } = await both(t, folders(t));
+  const { url, door, sockets } = await both(t, folders(t));
   const ws = new WebSocket(`${url.replace("http", "ws")}/api/live/socket?window=w1`);
   const words: string[] = [];
   ws.on("message", (some) => words.push(String(some)));
@@ -126,7 +127,12 @@ test("a WebSocket goes on both ways; one the share refuses is refused", async (t
   const no = new WebSocket(`${url.replace("http", "ws")}/refused`);
   const [e] = await once(no, "error");
   assert.match(String(e), /403/);
+  // a share that ends can't be found any more, and still hears who it has until it lets them go
   door.close();
+  ws.send("last");
+  while (words.length < 3) await once(ws, "message");
+  assert.equal(words[2], "heard last");
+  for (const one of sockets.clients) one.terminate();
   await once(ws, "close");
 });
 

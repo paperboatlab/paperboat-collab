@@ -177,7 +177,7 @@ export class SharedAlready extends Error {}
 export type Door = {
   /** Its socket. */
   socket: string;
-  /** Nobody finds it any more, and who came through it is let go. */
+  /** Nobody finds it any more. Who came through it already stays until the share lets them go: it writes first. */
   close(): void;
 };
 
@@ -211,12 +211,7 @@ export async function openDoor(o: {
     res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
     res.end(JSON.stringify(hello));
   });
-  const led = new Set<Duplex>();
-  server.on("upgrade", (req, socket, head) => {
-    led.add(socket);
-    socket.on("close", () => led.delete(socket));
-    o.upgrade(req, socket, head);
-  });
+  server.on("upgrade", o.upgrade);
   // made under another name: a socket that is found always answers
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -229,8 +224,6 @@ export async function openDoor(o: {
     close() {
       fs.rmSync(socket, { force: true });
       server.close();
-      server.closeAllConnections();
-      for (const one of led) one.destroy();
     },
   };
 }
