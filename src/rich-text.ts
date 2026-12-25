@@ -2,7 +2,15 @@
 import { type Node, Slice } from "prosemirror-model";
 import { isHistoryTransaction } from "prosemirror-history";
 import { EditorState, Plugin, PluginKey, TextSelection, type Transaction } from "prosemirror-state";
-import { type Mappable, Mapping, ReplaceAroundStep, ReplaceStep, Step, Transform } from "prosemirror-transform";
+import {
+  type Mappable,
+  Mapping,
+  ReplaceAroundStep,
+  ReplaceStep,
+  Step,
+  type StepMap,
+  Transform,
+} from "prosemirror-transform";
 import type { EditorProps, EditorView } from "prosemirror-view";
 import { around, type Branch, type Item, historyOf, ownHistory, puts, sameMap } from "./history.js";
 import { towards } from "./towards.js";
@@ -76,7 +84,7 @@ function snapshotChange(state: EditorState, theirs: Theirs, codec: RichTextOptio
 }
 
 /** `step` on `tr`; false when it doesn't fit the note as it is now. */
-const put = (tr: Transaction, step: Step) => {
+const put = (tr: Transform, step: Step) => {
   try {
     return !tr.maybeStep(step).failed;
   } catch {
@@ -113,6 +121,19 @@ function back(tr: Transaction, mine: Unconfirmed[]): boolean {
 function beside(mapping: Mapping, stays: boolean): Mappable {
   const side = stays ? -1 : 1;
   return { map: (pos) => mapping.map(pos, side), mapResult: (pos) => mapping.mapResult(pos, side) };
+}
+/** Whether what `step` puts in stays in front of what others have put at that place by now, which it goes on from: a
+ *  letter or a word typed on, or words that end their line there. */
+function keeps(step: ReplaceStep, mapping: Mapping, doc: Node, goesOn: Unconfirmed["goesOn"]): boolean {
+  const left = mapping.mapResult(step.from, -1),
+    parted = left.pos !== mapping.map(step.from, 1),
+    { parent, parentOffset, nodeAfter } = doc.resolve(left.pos);
+  return (
+    !left.deleted &&
+    (goesOn === "typing" ||
+      !!(parted && step.slice.content.firstChild?.isText && parentOffset === parent.content.size) ||
+      (goesOn === "word" && !/^\S/.test(nodeAfter?.text ?? "")))
+  );
 }
 /** A step made here, after `mapping`. */
 function late(step: Step, mapping: Mapping, stays: boolean): Step | null {
@@ -164,6 +185,73 @@ function wordBefore(doc: Node, pos: number) {
   return parent.textBetween(0, parentOffset, " ", " ").match(/(?:^|\s)(\S+)$/)?.[1];
 }
 
+/** What a step puts in; of the step that takes it back, what it took out. */
+const sliceOf = (step: Step) =>
+  step instanceof ReplaceStep || step instanceof ReplaceAroundStep ? step.slice : Slice.empty;
+/** The words and pictures of a piece, in a row. */
+function wordsOf(slice: Slice): string {
+  let out = "";
+  slice.content.descendants((node) => {
+    if (node.isLeaf) out += node.text ?? `\0${node.type.name}`;
+  });
+  return out;
+}
+
+/** Whether `change`, the steps of one transaction, is a move: one step takes something out and another puts it in, as
+ *  in a drag or a moved block. A step that puts words in the place of others is no part of a move. */
+function isMove(change: Unconfirmed[]): boolean {
+  let out = "",
+    into = "",
+    takesOut = false,
+    putsIn = false;
+  for (const { step, inverted, undo } of change) {
+    const taken = wordsOf(sliceOf(inverted)),
+      given = wordsOf(sliceOf(step));
+    if (undo || (taken && given)) return false;
+    takesOut ||= takes(step);
+    putsIn ||= puts(step);
+    out += taken;
+    into += given;
+  }
+  return takesOut && putsIn && out === into;
+}
+
+/** Whether `insert` puts in just what `take` took out, which was `taken`: a move that can take along what others have
+ *  typed there. */
+const carries = (take: Step, insert: Step, taken: Slice) =>
+  take instanceof ReplaceStep &&
+  !take.slice.size &&
+  insert instanceof ReplaceStep &&
+  insert.from === insert.to &&
+  insert.slice.eq(taken);
+
+/** What a move takes out of one place and puts in at another: the map that takes it out, mirrored with the next one,
+ *  which puts it in, and where it stood before. `inline`: it was a piece of a line, or of lines, not whole blocks. */
+type Moved = { at: number; from: number; to: number; inline: boolean };
+
+/** The maps from `start` on, for the place or range of `step` (of a selection, too). A range that crosses an end of
+ *  what has moved keeps to the old place: with one end alone in the new one, it would take in all that stands between.
+ *  So does a place between two blocks, beside blocks that have moved. */
+function mappingSince(
+  maps: readonly StepMap[],
+  mirrors: number[],
+  moves: Moved[],
+  start: number,
+  step: object,
+): Mapping {
+  const { pos, from = pos ?? 0, to = pos === undefined ? from : pos + 1 } = step as Partial<Record<string, number>>;
+  let pairs = mirrors;
+  for (const m of moves) {
+    if (m.at < start) continue;
+    const before = new Mapping(maps, pairs, start, m.at),
+      found = (p: number, side: number) => (p > m.from && p < m.to) || p === (side > 0 ? m.from : m.to),
+      a = before.map(from, 1),
+      crosses = from < to ? found(a, 1) !== found(before.map(to, -1), -1) : !m.inline && (a === m.from || a === m.to);
+    if (crosses) pairs = pairs.filter((_, i) => pairs[i - (i % 2)] !== m.at || pairs[i - (i % 2) + 1] !== m.at + 1);
+  }
+  return new Mapping(maps, pairs, start, maps.length);
+}
+
 /**
  * Puts `mine` on `tr` again, each step where it still fits, and makes the history follow (settle). `tr` has taken
  * what was typed here back, and has the others' steps on it. `lost`: the note's text before this, when words typed
@@ -188,7 +276,14 @@ function again(
     // looks at the first pair that a step is in, so those of an undo stand in front. One list for all: a long queue
     // would be slow with a copy for each step.
     mirrors: number[] = [],
-    mappingFrom = (from: number) => new Mapping(maps, mirrors, from, maps.length);
+    moves: Moved[] = [],
+    // the map at `at` takes out what the next one puts in
+    move = (at: number) => {
+      const { from, to } = tr.steps[at] as ReplaceStep;
+      mirrors.unshift(at, at + 1);
+      moves.push({ at, from, to, inline: tr.docs[at].resolve(from).parent.inlineContent });
+    },
+    since = (start: number, step: object) => mappingSince(maps, mirrors, moves, start, step);
   let lost = false,
     first = false; // the next step that goes on is the first of its change
   const goOn = (step: Unconfirmed) => {
@@ -199,11 +294,97 @@ function again(
     for (let i = from; i < tr.steps.length; i++)
       goOn({ step: tr.steps[i], inverted: tr.steps[i].invert(tr.docs[i]), undo: mine[k].undo });
   };
+  // the others' moves: what was typed here in what they moved goes where that went
+  for (let i = n; i + 1 < tr.steps.length; i++) {
+    const take = tr.steps[i];
+    if (take instanceof ReplaceStep && carries(take, tr.steps[i + 1], tr.docs[i].slice(take.from, take.to))) move(i);
+  }
+  // Once another person's change is in what a move takes, the copy has its places elsewhere than the one that was
+  // typed here: a place in that one is then found through the old place, by the two maps of a move as a pair. So of an
+  // undo or redo of it that follows. `begun`: where the change that goes on now begins in `tr`.
+  let met = false,
+    begun = 0;
+  const paired = () => {
+    const [take, insert, more] = tr.steps.slice(begun);
+    if (
+      met &&
+      insert &&
+      !more &&
+      take instanceof ReplaceStep &&
+      carries(take, insert, tr.docs[begun].slice(take.from, take.to))
+    )
+      mirrors.unshift(begun, begun + 1);
+  };
+  /** A drag or a move goes on whole or not at all: with a part of it, its words would stand twice, or nowhere. The
+   *  steps that `change`, from step `k` of `mine` on, goes on as, or null. `plain`: it takes along what stands in the old
+   *  place now. Else it goes on only where what it takes out is as it was. */
+  const wholly = (k: number, change: Unconfirmed[], plain: boolean): { steps: Step[]; changed: boolean } | null => {
+    const trial = new Transform(tr.doc),
+      done = maps.slice(),
+      pairs = mirrors.slice();
+    let taken = Slice.empty,
+      changed = false;
+    for (const [i, { step: original, inverted, goesOn }] of change.entries()) {
+      const mapping = mappingSince(done, pairs, moves, n - k - i, original),
+        inserts = original instanceof ReplaceStep && original.from === original.to;
+      let step = late(original, mapping, inserts && keeps(original, mapping, trial.doc, goesOn));
+      if (step && plain && i) step = new ReplaceStep((step as ReplaceStep).from, (step as ReplaceStep).from, taken);
+      if (!step || !put(trial, step)) return null;
+      // What a plain move takes goes along as it is now, empty lines too. Another goes on only where what it takes is
+      // as it was: of a step that took no words, only where it takes none now.
+      if (plain ? !i : takes(original)) {
+        const was = sliceOf(inverted);
+        taken = sliceOf(step.invert(trial.docs[i]));
+        if (plain) {
+          if (taken.openStart !== was.openStart || taken.openEnd !== was.openEnd) return null;
+          changed ||= !taken.eq(was);
+        } else if (wordsOf(was) ? !taken.eq(was) : wordsOf(taken)) return null;
+      }
+      pairs.push(n - 1 - k - i, done.length);
+      done.push(trial.mapping.maps[i]);
+    }
+    return { steps: trial.steps, changed };
+  };
   for (let k = 0; k < n; k++) {
     // step k was made on the note as it was after the first k steps: from there, all that came after them in this
     // transaction takes it to where it goes on again; what one of them took back, its pair puts back
+    let end = k + 1;
+    if (!k || mine[k].first) while (end < n && !mine[end].first) end++;
+    const change = end > k + 1 ? mine.slice(k, end) : [];
+    const [take, insert] = change,
+      // a move of blocks, empty ones too, or of a piece of text
+      plain =
+        change.length === 2 && !take.undo && carries(take.step, insert.step, (take.inverted as ReplaceStep).slice);
+    if (!k || mine[k].first) {
+      paired();
+      begun = tr.steps.length;
+    }
+    if (change.length && (plain || isMove(change))) {
+      const goes = wholly(k, change, plain);
+      met ||= !!goes?.changed;
+      // What was typed in the copy, later, goes back to the old place with it, and on from there to the new one: for a
+      // move that doesn't go in, only that far.
+      if (plain && !goes) move(n - 2 - k);
+      else if (plain && met) mirrors.unshift(n - 2 - k, n - 1 - k);
+      first ||= !!take.first;
+      for (const [i, { step, undo, goesOn }] of change.entries()) {
+        const from = tr.steps.length;
+        if (!goes) {
+          went.push({ from, to: from });
+          lost ||= puts(step);
+          continue;
+        }
+        const next = goes.steps[i];
+        tr.step(next);
+        went.push({ from, to: from + 1, mirror: from });
+        mirrors.push(n - 1 - k - i, from);
+        goOn({ step: next, inverted: next.invert(tr.docs[from]), undo, goesOn });
+      }
+      k = end - 1;
+      continue;
+    }
     const { step: original, undo } = mine[k],
-      here = () => mappingFrom(n - k),
+      here = () => since(n - k, original),
       from = tr.steps.length,
       on: Went = { from, to: from };
     first ||= !!mine[k].first;
@@ -232,7 +413,7 @@ function again(
       } else
         for (let i = went[which].to - 1; i >= went[which].from; i--) {
           const inverse = tr.steps[i].invert(tr.docs[i]),
-            mirror = back(inverse, mappingFrom(i + 1));
+            mirror = back(inverse, since(i + 1, inverse));
           if (mirror === false) lost ||= puts(inverse);
           if (typeof mirror !== "number") continue;
           mirrors.unshift(i, mirror);
@@ -246,13 +427,8 @@ function again(
     }
     if (original instanceof ReplaceStep && original.from === original.to) {
       const left = mapping.mapResult(original.from, -1),
-        parted = left.pos !== mapping.map(original.from, 1),
-        { parent, parentOffset, nodeAfter } = tr.doc.resolve(left.pos);
-      stays =
-        !left.deleted &&
-        (goesOn === "typing" ||
-          (parted && original.slice.content.firstChild?.isText && parentOffset === parent.content.size) ||
-          (goesOn === "word" && !/^\S/.test(nodeAfter?.text ?? "")));
+        parted = left.pos !== mapping.map(original.from, 1);
+      stays = keeps(original, mapping, tr.doc, goesOn);
       const was = tr.docs[n - 1 - k],
         before = was.resolve(original.from).nodeBefore?.text ?? "",
         at = beside(mapping, stays).map(original.from),
@@ -296,9 +472,10 @@ function again(
     mirrors.push(n - 1 - k, on.mirror);
     goOn({ step, inverted: step.invert(tr.docs[on.mirror]), undo, goesOn });
   }
+  paired();
   // Follow the caret through each step that went out and back in, even if a different
   // step needs recovery. Without the pairs, a whole pending run maps to its end.
-  const mapping = mappingFrom(0);
+  const mapping = since(0, state.selection);
   const typing = follow(state, tr, mapping);
   if (lost && state.selection.empty && mapping.mapResult(state.selection.head, -1).deleted)
     tr.setMeta("liveLostCaret", true);
