@@ -22,6 +22,9 @@ function shared(text = model) {
   const offline = new Set<string>();
   const receivers = new Map<string, (event: Record<string, unknown>) => void>();
   const jobs: (() => void)[] = [];
+  // a window's Save that is still on its way to the host, or whose answer is on its way back; notices it doesn't get
+  const slow = new Map<string, { request?: Promise<void>; answer?: Promise<void> }>();
+  const unheard = new Set<string>();
   const host = liveFile({
     workspace: "hub",
     path: name,
@@ -47,14 +50,18 @@ function shared(text = model) {
     allowed: (scope) => !revoked.has(scope.window),
     emit(event, except) {
       events.push(event);
-      for (const [id, receive] of receivers) if (id !== except && !offline.has(id)) receive(event);
+      for (const [id, receive] of receivers)
+        if (id !== except && !offline.has(id) && !unheard.has(`${id} ${event.type}`)) receive(event);
     },
   });
   const scope = (id: string) => ({ workspace: "hub", document: name, actor: id, window: id });
   function client(id: string) {
     const ask: Ask = async (route, body) => {
       if (offline.has(id)) throw new Error("offline");
-      return host.handle(scope(id), route, JSON.parse(JSON.stringify(body)));
+      if (route === "save") await slow.get(id)?.request;
+      const answer = host.handle(scope(id), route, JSON.parse(JSON.stringify(body)));
+      if (route === "save") await slow.get(id)?.answer;
+      return answer;
     };
     const session = new DocumentSession<FileText, CodeChange>(
       { window: id, path: name, text: disk.text, ask, connected: () => !offline.has(id), later: (f) => jobs.push(f) },
@@ -72,7 +79,7 @@ function shared(text = model) {
     }
     assert.fail("requests did not settle");
   }
-  return { host, disk, kept, events, revoked, offline, scope, client, drain };
+  return { host, disk, kept, events, revoked, offline, slow, unheard, scope, client, drain };
 }
 function insert(session: DocumentSession<FileText, CodeChange>, after: string, words: string) {
   const from = session.state.editor.doc.toString().indexOf(after) + after.length;
@@ -93,6 +100,72 @@ test("two pages type into one file, which is written as they go", async () => {
   assert.match(hub.disk.text, /Real phi\(start = 0\.1\);/);
   assert.match(hub.disk.text, /der\(w\) = -sin\(phi\);/);
   assert.equal(a.status().head, "saved");
+});
+
+/** Two pages on the file, the first's Save held on its way there or back until `arrive`. */
+async function slowSave(way: "request" | "answer") {
+  const hub = shared(),
+    a = hub.client("a"),
+    b = hub.client("b");
+  await hub.drain();
+  insert(a, "Real phi", "(start = 0.1)");
+  await hub.drain();
+  let arrive!: () => void, lose!: () => void;
+  const held = new Promise<void>((done, lost) => {
+    arrive = done;
+    lose = () => lost(new Error("offline"));
+  });
+  hub.slow.set("a", { [way]: held });
+  const saving = a.save();
+  await turn();
+  return { hub, a, b, saving, arrive, lose };
+}
+
+test("a Save that another person types into says the words were taken, not that it failed", async () => {
+  for (const [way, unheard] of [
+    ["answer"],
+    ["request"],
+    ["answer", "a live-saved"],
+    ["request", "a live-saved"],
+  ] as const) {
+    const { hub, a, b, saving, arrive } = await slowSave(way);
+    if (unheard) hub.unheard.add(unheard);
+    insert(b, "Real w", "(start = 0)");
+    await hub.drain();
+    arrive();
+    const where = `${way} held${unheard ? ", its notice lost" : ""}`;
+    assert.deepEqual(await saving, { saved: false, movedOn: true }, where);
+    // "saved" only once it is known of the other's words too: a notice tells it, or the join after a refused Save
+    assert.equal(a.status().head, unheard && way === "answer" ? "saving" : "saved", where);
+    assert.match(hub.disk.text, /Real phi\(start = 0\.1\);\n {2}Real w\(start = 0\);/);
+  }
+});
+
+test("a Save that this person types on into says the same", async () => {
+  const { a, saving, arrive } = await slowSave("answer");
+  insert(a, "Real w", "(start = 0)");
+  arrive();
+  assert.deepEqual(await saving, { saved: false, movedOn: true });
+  assert.equal(a.status().head, "saving");
+});
+
+test("a Save that the host doesn't answer, or can't write, is not taken for one that another typed into", async () => {
+  const gone = await slowSave("request");
+  insert(gone.b, "Real w", "(start = 0)");
+  await gone.hub.drain();
+  gone.lose();
+  assert.deepEqual(await gone.saving, { saved: false });
+
+  const full = await slowSave("answer");
+  full.hub.disk.readOnly = true;
+  insert(full.b, "Real w", "(start = 0)");
+  await full.hub.drain();
+  full.arrive();
+  const result = await full.saving;
+  assert.equal(result.saved, false);
+  assert.ok(result.why);
+  assert.ok(!("movedOn" in result));
+  assert.equal(full.a.status().head, "not saved");
 });
 
 test("a change from outside joins the live text, and what was not yet sent stays", async () => {
