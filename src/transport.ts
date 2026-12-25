@@ -477,8 +477,12 @@ export abstract class Session<T> {
     void this.close();
   }
 
-  /** Ctrl S: what was typed is written to the file now. */
-  async save(): Promise<{ saved: boolean; why?: string }> {
+  /**
+   * Ctrl S: what was typed is written to the file now. `saved`: the file holds the text as it is here. `movedOn`: the
+   * server took what was typed up to the asking, and the text has changed since, so it isn't `saved`: the newer words
+   * are still to be written. Neither: it isn't in the file, and `why` may say what stops it.
+   */
+  async save(): Promise<{ saved: boolean; movedOn?: boolean; why?: string }> {
     if (this.ended) return { saved: false };
     if (!this.joined) await this.settle();
     for (let i = 0; i < 5 && this.live.unconfirmed.length && !this.ended; i++) {
@@ -489,14 +493,19 @@ export abstract class Session<T> {
     const generation = ++this.writeGeneration,
       session = this.session,
       { epoch, version } = this.live;
+    // Nothing waited here when the server was asked. Newer words are no failure of what was asked.
+    const since = (wrote: boolean) =>
+      !this.held && (this.live.version > version || (wrote && this.pending)) && { movedOn: true };
     try {
       const r = await this.ask("save", { window: this.window, path: this.path, session, epoch, version });
       if (session !== this.session || this.live.epoch !== epoch || this.ended) return { saved: false };
+      // the server's word for what was asked: that much is in the file, whatever has come since
+      const wrote = r.status === 200 && r.body?.saved === true && matchesPosition({ session, epoch, version }, r.body);
+      // 409: the server is past what was asked
+      const took = wrote || r.status === 409;
       if (generation !== this.writeGeneration) {
-        return {
-          saved: this.live.version === version && this.status().head === "saved",
-          ...(this.held && { why: this.held }),
-        };
+        const saved = this.live.version === version && this.status().head === "saved";
+        return { saved, ...(!saved && took && since(wrote)), ...(this.held && { why: this.held }) };
       }
       if (
         r.status === 409 ||
@@ -504,19 +513,20 @@ export abstract class Session<T> {
           (!matchesPosition({ session, epoch, version }, r.body) || typeof r.body?.saved !== "boolean"))
       ) {
         await this.settle();
-        return { saved: false };
+        const same = session === this.session && this.live.epoch === epoch;
+        return { saved: false, ...(took && same && since(false)) };
       }
-      if (this.live.version !== version) return { saved: false };
-      const saved = r.status === 200 && r.body?.saved === true,
-        why = typeof r.body?.why === "string" ? r.body.why : undefined;
-      if (saved) {
+      if (!wrote && this.live.version !== version) return { saved: false };
+      const why = typeof r.body?.why === "string" ? r.body.why : undefined;
+      if (wrote) {
         this.held = undefined;
         this.set({ written: Math.max(version, this.live.written) });
       } else if (why) {
         this.held = why;
         this.after();
       }
-      return { saved: saved && this.live.version === version && !this.pending && !this.held, ...(why ? { why } : {}) };
+      const saved = wrote && this.live.version === version && !this.pending && !this.held;
+      return { saved, ...(!saved && since(wrote)), ...(why ? { why } : {}) };
     } catch {
       if (
         generation === this.writeGeneration &&
