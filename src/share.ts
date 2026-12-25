@@ -205,8 +205,8 @@ export type Door = {
 
 /** The share takes the folder `root`, before it starts anything: of two that begin at once, one gets it. The socket
  *  answers `GET /` with what the share is for, and hands every other request, and each WebSocket, to the share once that
- *  has opened it. Throws `SharedAlready`, or an Error when the runtime folder isn't this user's or its path is too
- *  long. */
+ *  has opened it. Throws `SharedAlready`, or an Error when the runtime folder isn't this user's, its path is too long
+ *  or something that is no share's socket holds the socket's name. */
 export async function openDoor(o: { runtimeDir: string; hub: string; root: string }): Promise<Door> {
   const folder = doors(o.runtimeDir);
   const root = fs.realpathSync(o.root);
@@ -251,6 +251,10 @@ export async function openDoor(o: { runtimeDir: string; hub: string; root: strin
         socket = next;
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+        // What `look` doesn't take for a share's socket would be the next number for ever. Gone again: one more try.
+        const there = fs.lstatSync(next, { throwIfNoEntry: false });
+        if (there && !(there.isSocket() && there.uid === process.geteuid?.() && (there.mode & 0o077) === 0))
+          throw new Error(`${next} is in the way of the share's socket: remove it`);
       }
     }
     for (const one of (await look(socket)).old) fs.rmSync(one, { force: true });
