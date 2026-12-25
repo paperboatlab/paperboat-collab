@@ -30,6 +30,7 @@ async function both(t: TestContext, at: ReturnType<typeof folders>) {
   door.open({
     live,
     request: async (req, res) => {
+      if (req.url?.includes("too-large")) return void res.writeHead(413).end("no");
       let body = "";
       for await (const some of req) body += some;
       asked.push({ method: req.method, url: req.url, headers: req.headers, body });
@@ -98,6 +99,11 @@ test("a request goes on with its body and its answer comes back, without a word 
   assert.equal(asked[0].url, "/malachite/api/live/steps?window=w1");
   assert.equal(asked[0].headers["content-type"], "application/json");
   for (const name of ["x-paperboat-person-id", "cookie", "origin"]) assert.equal(asked[0].headers[name], undefined);
+  // the share may answer before it has all of a request
+  for (let i = 0; i < 10; i++) {
+    const early = await fetch(`${url}/too-large`, { method: "POST", body: "x".repeat(3_000_000) });
+    assert.deepEqual([early.status, await early.text()], [413, "no"]);
+  }
 });
 
 test("a stream comes event by event, and ends on both sides when the page goes", async (t) => {

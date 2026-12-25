@@ -116,7 +116,9 @@ export function passOn(share: RunningShare, to: string, req: IncomingMessage, re
     socketPath: share.socket,
     path: to,
     method: req.method,
-    headers: pick(req.headers, ASKED),
+    // closed from here once the answer is there: were the share to close it, an answer that comes before the request is
+    // all written would be lost
+    headers: { ...pick(req.headers, ASKED), connection: "keep-alive" },
     agent: false,
   });
   on.on("response", (answer) => {
@@ -131,7 +133,10 @@ export function passOn(share: RunningShare, to: string, req: IncomingMessage, re
     if (res.headersSent) res.destroy();
     else res.writeHead(503, { "cache-control": "no-store" }).end();
   });
-  res.on("close", () => on.destroy());
+  res.on("close", () => {
+    on.destroy();
+    req.unpipe(on).resume(); // the rest of it, after an early answer: the page's next request is behind it
+  });
   req.pipe(on);
 }
 
