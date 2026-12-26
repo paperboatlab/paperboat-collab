@@ -159,6 +159,10 @@ export abstract class Session<T> {
   /** Words that have no place in the document any more and couldn't be kept as a version yet: nothing is sent until they are. */
   private keeping: { version?: number; text: string }[] = [];
   private keepingNow = false;
+  /** Texts with words that Ctrl Z couldn't put back, until each is a version. Sending goes on beside them: no change
+   *  took their place, so there is none they have to be kept before. */
+  private beside: string[] = [];
+  private besideNow = false;
   /** What is said of a change the server can never take, and of its copy. */
   private unfit?: { said: string; copy: string; at: number };
   /** The changes one request takes: fewer while the one that the server can't take is looked for. */
@@ -250,6 +254,12 @@ export abstract class Session<T> {
     if (this.wanted()) await Promise.race([this.pump(), this.wait(this.slowMs)]);
     // shown again while it was leaving: it stays
     if (this.ended || !this.here || !this.parked) return;
+    // A version the host doesn't make holds no window: one more try, and its words are with the page.
+    if (this.beside.length && !this.live.unconfirmed.length && !this.keeping.length && !this.held && !this.restarting) {
+      await Promise.race([this.keepBeside(), this.wait(this.slowMs)]);
+      if (this.ended || !this.here || !this.parked) return;
+      this.giveBeside();
+    }
     // words that couldn't be sent keep the window in the document until they are (after())
     if (this.pending || this.held || this.restarting) return; // still need to hear when a failed write succeeds
     const generation = ++this.writeGeneration,
@@ -347,7 +357,7 @@ export abstract class Session<T> {
     const head: Head =
       live.closed && live.unconfirmed.length
         ? "not sent"
-        : this.held || this.keeping.length || this.displacing
+        : this.held || this.keeping.length || this.beside.length || this.displacing
           ? "not saved"
           : !this.joined ||
               this.settling ||
@@ -356,7 +366,8 @@ export abstract class Session<T> {
               live.written !== live.version
             ? "saving"
             : "saved";
-    const why = this.held ?? (this.unfit && this.unfit.said + (this.keeping.length ? "" : this.unfit.copy));
+    const why =
+      this.held ?? (this.unfit && this.unfit.said + (this.keeping.length || this.beside.length ? "" : this.unfit.copy));
     return {
       joined: this.joined,
       sealed: this.sealed,
@@ -468,7 +479,7 @@ export abstract class Session<T> {
 
   /** Words typed here that the server hasn't taken yet. */
   get pending(): boolean {
-    return this.live.unconfirmed.length > 0 || this.keeping.length > 0;
+    return this.live.unconfirmed.length > 0 || this.keeping.length > 0 || this.beside.length > 0;
   }
 
   /** What was typed here and not sent is given up: the document is what the server has, and the session ends. */
@@ -476,6 +487,7 @@ export abstract class Session<T> {
     if (this.ended) return;
     const got = this.giveUp();
     if (got) this.put(got);
+    this.giveBeside();
     void this.close();
   }
 
@@ -561,6 +573,7 @@ export abstract class Session<T> {
           if (this.here || this.pending || this.held || this.restarting || this.live.version > this.live.written)
             return;
         }
+        this.giveBeside();
         this.ended = true;
         if (!this.here) return;
         try {
@@ -910,6 +923,49 @@ export abstract class Session<T> {
     this.put(got.tr);
     if (lost !== null) void this.keepAgain();
   }
+  /** Ctrl Z had to leave a change in the note, and put nothing aside: this person is told. */
+  protected tellStayed() {
+    // what is said of words whose version isn't made yet stays
+    if (this.keeping.length || this.beside.length) return;
+    const said = "Ctrl Z couldn't take back a change, as somebody has worked on in it.";
+    this.unfit = { said, copy: "", at: Date.now() };
+  }
+  /** Texts with words that Ctrl Z couldn't put back, each to be a version of its own, and this person is told. */
+  protected keepAside(texts: string[]) {
+    this.beside.push(...texts);
+    this.unfit = {
+      said: "Ctrl Z couldn't put some words back.",
+      copy: " A version with them is kept.",
+      at: Date.now(),
+    };
+    void this.keepBeside();
+  }
+  private async keepBeside() {
+    if (this.besideNow || this.ended) return;
+    this.besideNow = true;
+    try {
+      while (this.beside.length) {
+        const text = this.beside[0];
+        if (!(await this.keep(undefined, text))) break;
+        // they can have been given up meanwhile
+        if (this.beside[0] !== text) continue;
+        this.beside.shift();
+        // the version is there now: that is said for a while, too
+        if (!this.beside.length && this.unfit) this.unfit.at = Date.now();
+      }
+      if (this.beside.length) this.later(() => void this.keepBeside(), this.keepMs);
+    } finally {
+      this.besideNow = false;
+      this.after();
+    }
+  }
+  /** No version is waited for any more: the words stay with the page, as a closed window's do. */
+  private giveBeside() {
+    if (!this.beside.length) return;
+    for (const text of this.beside.splice(0)) this.unkept?.(text.replace(UNFIT, ""));
+    if (this.unfit)
+      this.unfit = { ...this.unfit, copy: this.unkept ? " Download a copy to keep it." : "", at: Date.now() };
+  }
   private hold(text: string) {
     this.keeping.push({ text });
     this.after();
@@ -961,7 +1017,8 @@ export abstract class Session<T> {
       !this.restarting &&
       !this.leaving &&
       !this.held &&
-      !this.pending
+      !this.live.unconfirmed.length &&
+      !this.keeping.length
     )
       void this.leave();
     this.tell();
@@ -1059,7 +1116,9 @@ export abstract class Session<T> {
           void this.settle();
           return false;
         }
-        if (this.unfit && Date.now() - this.unfit.at > TOLD_MS) this.unfit = undefined;
+        // what is said of words whose version isn't made yet stays as long as "not saved" does
+        if (this.unfit && !this.keeping.length && !this.beside.length && Date.now() - this.unfit.at > TOLD_MS)
+          this.unfit = undefined;
         this.set({ ack: mine.length, version: b.version });
       }
       return true;
