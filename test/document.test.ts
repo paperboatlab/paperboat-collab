@@ -36,6 +36,8 @@ class Host {
   disk = initial;
   blocked = false;
   beforeCatchUp?: () => void;
+  /** A join is answered only after it. */
+  gate?: Promise<void>;
   resyncs = 0;
   lose = "";
   offline = new Set<string>();
@@ -63,6 +65,7 @@ class Host {
       if (this.offline.has(id)) throw new Error("offline");
       const reply = (status: number, body: Record<string, unknown>) => ({ status, body });
       const { id: session, epoch, version } = this.order;
+      if (route === "join") await this.gate;
       if (route === "join")
         return reply(200, {
           session,
@@ -729,3 +732,34 @@ for (const kind of ["disconnect", "remove"] as const)
           assert.deepEqual(peer.state.diagram.history, supersede ? [[{ kind: "rename", id: "c", name: "local" }]] : []);
           assert.deepEqual(host.recovery, []);
         });
+
+test("Ctrl S while a join is on its way waits for it, or says that the hub is joining again", async () => {
+  const host = new Host(),
+    a = host.client("a");
+  await host.drain();
+  a.edit({ part: "source", change: a.state.source.editor.update({ changes: { from: 1, insert: "A" } }) });
+  await host.drain();
+  let open = () => {};
+  host.gate = new Promise((done) => {
+    open = done;
+  });
+  a.again();
+  let answer: unknown;
+  const saving = a.save().then((r) => {
+    answer = r;
+  });
+  await turn();
+  assert.equal(answer, undefined);
+  open();
+  await saving;
+  assert.deepEqual(answer, { saved: true });
+  assert.equal(host.disk, a.text);
+  await host.drain();
+  // one that takes long
+  host.gate = new Promise(() => {});
+  a.again();
+  const slow = a.save();
+  await turn();
+  for (const job of host.jobs.splice(0)) job();
+  assert.deepEqual(await slow, { saved: false, why: "The hub is joining again" });
+});
