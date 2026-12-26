@@ -2,7 +2,7 @@
 // over what came in after it and then applies it whole: the undo of an Enter takes away everything that
 // stands between the two halves by now, another person's paragraph too. Here a step goes around what came in since: that
 // stays, whole words of it, and only the rest goes. With nothing come in since, it is ProseMirror's own undo.
-import { type Fragment, type Node, type ResolvedPos, Slice } from "prosemirror-model";
+import { Fragment, type Node, type ResolvedPos, Slice } from "prosemirror-model";
 import { history, redo as plainRedo, undo as plainUndo } from "prosemirror-history";
 import {
   type Command,
@@ -19,7 +19,7 @@ import {
   ReplaceAroundStep,
   ReplaceStep,
   type Step,
-  StepMap,
+  type StepMap,
   Transform,
 } from "prosemirror-transform";
 import { isMoved, markMoved } from "./moved.js";
@@ -196,6 +196,9 @@ function runsOf(original: ReplaceStep, maps: Mapping): ReplaceStep[] {
     i < length - 1 ? taken(run) : new ReplaceStep(run.from, run.to, original.slice),
   );
 }
+/** Steps around a piece, and which of them puts back what stood there. `maps`: where the steps' own don't serve the
+ *  history. */
+type Around = { steps: Step[]; maps?: StepMap[]; mirror: number };
 /** The same of a step that changes what stands around a piece and leaves the piece. The run beside the piece goes with
  *  the step, and so what others put farther out stays there. null: another person took the piece apart. */
 function runsAround(doc: Node, original: ReplaceAroundStep, maps: Mapping) {
@@ -222,53 +225,104 @@ function runsAround(doc: Node, original: ReplaceAroundStep, maps: Mapping) {
   return { steps: [...behind.map(taken), middle, ...before.map(taken)], mirror: behind.length };
 }
 
-/** The whole of `original` done, where runsAround can't: another person's Enter has parted the piece, or their words
- *  stand among ours. What stood around goes back with an empty place for the piece, and then into it goes all that is
- *  theirs, in its order: their words before the piece, the piece as it is now, their words behind it. null: some of
- *  that would find no place. */
-function wholeAround(tr: Transform, step: ReplaceAroundStep, original: ReplaceAroundStep, maps: Mapping): Back | null {
-  const { doc } = tr,
+/** runsAround's steps where those don't fit: another person's words stand among ours, or their Enter or paste has parted
+ *  the piece. What of ours stands between their words and the piece is taken out first, and their words go with the
+ *  piece. Nothing that stays is taken out and put in again, only the starts and ends of the nodes around it change. null:
+ *  another person took the piece apart in some other way. */
+function partedAround(doc: Node, original: ReplaceAroundStep, maps: Mapping) {
+  const { slice, insert } = original,
+    { structure } = original as { structure?: boolean },
+    before = ours(original.from, original.gapFrom, maps),
+    behind = ours(original.gapTo, original.to, maps),
+    // ours farthest from the piece go with the step: the leftmost of those before it and the rightmost of those behind
+    first = before.pop(),
+    last = behind.shift(),
     // with what came in right at its ends
     gap = { from: maps.map(original.gapFrom, -1), to: maps.map(original.gapTo, 1) },
-    before = cameIn(doc, original.from, original.gapFrom, maps, { from: step.from, to: gap.from }, true),
-    behind = cameIn(doc, original.gapTo, original.to, maps, { from: gap.to, to: step.to }, true),
-    whole = new Transform(doc);
-  if (!before || !behind || gap.from < step.from || gap.to > step.to || gap.from > gap.to) return null;
-  if (whole.maybeStep(new ReplaceStep(step.from, step.to, original.slice)).failed) return null;
-  // The maps are shaped as those of `original` taken back, with the piece where it stands now: a place in there is
-  // found again through them.
-  const back = [
-      new StepMap([
-        step.from,
-        gap.from - step.from,
-        original.insert,
-        gap.to,
-        step.to - gap.to,
-        original.slice.size - original.insert,
-      ]),
-    ],
-    theirs = [...before, gap, ...behind];
-  let at = step.from + original.insert;
-  for (const range of theirs) {
-    const piece = doc.slice(range.from, range.to),
-      was = whole.doc.content.size;
-    whole.replace(at, at, piece);
-    // ProseMirror leaves out, or adds, what it must to make a piece fit: it has to go in as it is
-    if (whole.doc.content.size !== was + piece.size) return null;
-    const map = whole.mapping.maps[whole.mapping.maps.length - 1];
-    if (range !== gap && piece.size) back.push(map);
-    at += piece.size;
+    tr = new Transform(doc);
+  for (const run of [...behind, ...before]) tr.delete(run.from, run.to);
+  const mirror = tr.steps.length,
+    at = (pos: number) => tr.mapping.map(pos, -1),
+    from = at(first?.from ?? gap.from),
+    gapFrom = at(first?.to ?? gap.from),
+    gapTo = at(last?.from ?? gap.to),
+    to = at(last?.to ?? gap.to);
+  if (from > gapFrom || gapFrom > gapTo || gapTo > to) return null;
+  const whole = new ReplaceAroundStep(from, to, gapFrom, gapTo, slice, insert, structure),
+    piece = tr.doc.slice(gapFrom, gapTo);
+  if (!piece.openStart && !piece.openEnd ? tr.maybeStep(whole).failed : !aroundParts(tr, whole)) return null;
+  // For the history it is that one step: the second of the two moves ends of nodes, and by their two maps the places
+  // beside those would be lost to the changes before.
+  return { steps: tr.steps, maps: [...tr.mapping.maps.slice(0, mirror), whole.getMap()], mirror };
+}
+
+/** `step`, whose piece is parted into lines and blocks side by side, as two: what stood around goes back around the
+ *  first of them, and then the ends of the nodes that came back go on past the others. false: the piece isn't parted
+ *  so, and `tr` may hold the first of the two. */
+function aroundParts(tr: Transform, step: ReplaceAroundStep): boolean {
+  const { from, to, gapFrom, gapTo, slice, insert } = step,
+    { structure } = step as { structure?: boolean },
+    $from = tr.doc.resolve(from),
+    $first = tr.doc.resolve(gapFrom),
+    $last = tr.doc.resolve(gapTo);
+  if (
+    !$first.parent.isTextblock ||
+    !$last.parent.isTextblock ||
+    $last.depth !== $first.depth ||
+    $first.sharedDepth(gapTo) !== $first.depth - 1 ||
+    gapTo !== $last.end()
+  )
+    return false;
+  // The slice says what goes around the piece from some depth down. Where the parts stand higher than that, say it from
+  // their height, in the nodes `from` is in.
+  const start = $from.depth - slice.openStart,
+    base = Math.min(start, $first.depth - 1);
+  if (base < 0) return false;
+  let content = slice.content;
+  for (let d = start; d > base; d--) content = Fragment.from($from.node(d).copy(content));
+  const open = slice.openEnd + start - base,
+    openStart = slice.openStart + start - base,
+    // where the piece goes in what comes back: in a line, with only the ends of its nodes behind it
+    $in = tr.doc.type.create(null, content).resolve(insert + openStart),
+    nodes = $in.depth - 1,
+    // the nodes the parts are in, below `base`: they close behind the piece
+    old = $first.depth - 1 - base;
+  if (
+    !$in.parent.isTextblock ||
+    content.size - $in.pos !== $in.depth ||
+    nodes < open ||
+    to - $last.after() !== old + open
+  )
+    return false;
+  // The first part gets what stood around, and after it the nodes of the others open again: with an empty line in one
+  // that has to begin with a line, which goes with the second step.
+  let again = Fragment.empty,
+    // what stands first in the innermost of them
+    next = $first.node(-1).content.cut($first.after() - $first.start(-1), $last.after() - $first.start(-1));
+  for (let d = base + old; d > base; d--) {
+    const node = $first.node(d),
+      needs = node.type.contentMatch.fillBefore(next) ?? Fragment.empty;
+    next = again = Fragment.from(node.copy(needs.append(again)));
   }
-  try {
-    whole.doc.check(); // what stood around can be left empty, with the piece taken out by another
-  } catch {
-    return null;
-  }
-  const again = new Transform(doc);
-  towards(again, doc, whole.doc, 0);
-  if (!again.doc.eq(whole.doc)) return null;
-  for (const s of again.steps) tr.step(s);
-  return { maps: back, mirror: 0 };
+  const reopened = again.size - old;
+  const one = new ReplaceAroundStep(
+    from,
+    $first.after(),
+    gapFrom,
+    $first.end(),
+    new Slice(content.append(again), openStart, old),
+    insert,
+    structure,
+  );
+  if (tr.maybeStep(one).failed) return false;
+  // Then the ends of its nodes go behind the other parts, and those of them that were open take in what follows.
+  let ends = Slice.empty;
+  for (let d = nodes; d > open; d--)
+    ends = new Slice(Fragment.from($in.node(d).copy(ends.content)), ends.openStart + 1, 0);
+  const end = from + insert + ($first.end() - gapFrom) + 1,
+    others = one.getMap().map($last.after(), -1);
+  const on = new ReplaceAroundStep(end, others + old + open, end + nodes + reopened, others, ends, 0, reopened === old);
+  return !tr.maybeStep(on).failed;
 }
 
 /** The maps of a step taken back, the way its neighbours in the history count, and which of them puts back what the step
@@ -288,9 +342,12 @@ function all(tr: Transform, steps: Step[]): true | null {
 export function around(tr: Transform, step: Step, original: Step, maps: Mapping, exact: boolean): Back | null {
   if (step instanceof ReplaceAroundStep && original instanceof ReplaceAroundStep) {
     if (exact) {
-      const runs = runsAround(tr.doc, original, maps);
-      if (runs && all(tr, runs.steps)) return { maps: runs.steps.map((s) => s.getMap()), mirror: runs.mirror };
-      return wholeAround(tr, step, original, maps);
+      for (const way of [runsAround, partedAround]) {
+        const done: Around | null = way(tr.doc, original, maps);
+        if (done && all(tr, done.steps))
+          return { maps: done.maps ?? done.steps.map((s) => s.getMap()), mirror: done.mirror };
+      }
+      return null;
     }
     const { from, gapFrom, gapTo, to } = step;
     if (

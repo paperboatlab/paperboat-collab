@@ -159,8 +159,8 @@ for (const [name, acts] of rounds)
   });
 
 /** The line `alpha one` and a quote of two lines: Ada cuts from the one into the other, Bob has `then` done to the line
- *  that is left, and Ada presses Ctrl Z. */
-function cut(then: (bob: Writer) => void) {
+ *  that is left, and Ada presses Ctrl Z. `meanwhile` is what Bob does, and has not sent, when that arrives. */
+function cut(then: (bob: Writer) => void, meanwhile?: (bob: Writer) => void) {
   const [first, second, third] = note("alpha one", "beta two", "gamma").children,
     block = (line: Node) => paragraph(line.textContent),
     server = new Server(
@@ -175,9 +175,11 @@ function cut(then: (bob: Writer) => void) {
   then(bob);
   bob.send();
   ada.read();
+  meanwhile?.(bob);
   ada.undoAll();
   ada.send();
-  return { doc: server.doc, ada };
+  bob.send();
+  return { doc: server.doc, ada, bob };
 }
 
 test("Ctrl Z brings a cut back around another person's Enter in the line that was left", () => {
@@ -189,6 +191,26 @@ test("Ctrl Z brings a cut back around another person's Enter in the line that wa
     String(doc),
     'doc(paragraph("alpha one"), quote(paragraph("beta "), paragraph("two"), paragraph("gamma")))',
   );
+  assert.equal(ada.aside.length, 0);
+});
+
+test("Ctrl Z leaves what stays in its place: another person's caret, bold and what they haven't sent", () => {
+  const { doc, ada, bob } = cut(
+    (bob) => {
+      bob.select(6); // after `alpa `
+      bob.type("\n");
+      bob.apply(bob.state.tr.addMark(8, 11, schema.marks.bold.create())); // `two`
+    },
+    (bob) => {
+      bob.select(19); // after `gamma`, which the cut never touched
+      bob.type("NEW");
+    },
+  );
+  assert.equal(
+    String(doc),
+    'doc(paragraph("alpha one"), quote(paragraph("beta "), paragraph(bold("two")), paragraph("gammaNEW")))',
+  );
+  assert.equal(bob.state.selection.$head.parent.textContent, "gammaNEW");
   assert.equal(ada.aside.length, 0);
 });
 
@@ -209,7 +231,8 @@ test("Ctrl Z that can't put cut words back leaves the note and puts them aside f
 test("a window asks its host to keep a version with the words Ctrl Z couldn't put back", async () => {
   const jobs: (() => void)[] = [],
     versions: string[] = [];
-  let version = 0;
+  let version = 0,
+    keeps = false;
   const client = new RichTextSession(
     {
       path: "note",
@@ -218,7 +241,10 @@ test("a window asks its host to keep a version with the words Ctrl Z couldn't pu
       connected: () => true,
       later: (job) => jobs.push(job),
       async ask(route, body) {
-        if (route === "keep") versions.push(String(body.text));
+        if (route === "keep") {
+          versions.push(String(body.text));
+          return { status: 200, body: { kept: keeps } };
+        }
         if (route === "steps") version += (body.steps as unknown[]).length;
         const joined = { session: "one", epoch: 1, version, text: "", saved: true };
         return { status: 200, body: route === "join" ? joined : { kept: true, version } };
@@ -257,5 +283,20 @@ test("a window asks its host to keep a version with the words Ctrl Z couldn't pu
   assert.deepEqual(versions, []);
   undo(client.state, (tr) => client.apply(tr));
   await tick();
-  assert.deepEqual(versions, ["alpha one\nbet\na two\ngamma"]);
+  assert.equal(versions[0], "alpha one\nbet\na two\ngamma");
+  // no version can be made: what is typed still goes out, and the version is asked for again beside it
+  assert.equal(client.status().why, "Ctrl Z couldn't put some words back.");
+  const before = version;
+  client.apply(client.state.tr.insertText("new ", 3));
+  await tick();
+  await tick();
+  assert.equal(version, before + 1);
+  assert.ok(versions.length > 1);
+  assert.equal(client.status().head, "not saved");
+  assert.ok(client.pending);
+  keeps = true;
+  await tick();
+  await tick();
+  assert.equal(client.status().why, "Ctrl Z couldn't put some words back. A version with them is kept.");
+  assert.ok(!client.pending);
 });

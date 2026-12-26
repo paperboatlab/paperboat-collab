@@ -157,6 +157,10 @@ export abstract class Session<T> {
   /** Words that have no place in the document any more and couldn't be kept as a version yet: nothing is sent until they are. */
   private keeping: { version?: number; text: string }[] = [];
   private keepingNow = false;
+  /** Texts with words that Ctrl Z couldn't put back, until each is a version. Sending goes on beside them: no change
+   *  took their place, so there is none they have to be kept before. */
+  private beside: string[] = [];
+  private besideNow = false;
   /** What is said of a change the server can never take, and of its copy. */
   private unfit?: { said: string; copy: string; at: number };
   /** The changes one request takes: fewer while the one that the server can't take is looked for. */
@@ -345,7 +349,7 @@ export abstract class Session<T> {
     const head: Head =
       live.closed && live.unconfirmed.length
         ? "not sent"
-        : this.held || this.keeping.length || this.displacing
+        : this.held || this.keeping.length || this.beside.length || this.displacing
           ? "not saved"
           : !this.joined ||
               this.settling ||
@@ -354,7 +358,8 @@ export abstract class Session<T> {
               live.written !== live.version
             ? "saving"
             : "saved";
-    const why = this.held ?? (this.unfit && this.unfit.said + (this.keeping.length ? "" : this.unfit.copy));
+    const why =
+      this.held ?? (this.unfit && this.unfit.said + (this.keeping.length || this.beside.length ? "" : this.unfit.copy));
     return {
       joined: this.joined,
       sealed: this.sealed,
@@ -466,7 +471,7 @@ export abstract class Session<T> {
 
   /** Words typed here that the server hasn't taken yet. */
   get pending(): boolean {
-    return this.live.unconfirmed.length > 0 || this.keeping.length > 0;
+    return this.live.unconfirmed.length > 0 || this.keeping.length > 0 || this.beside.length > 0;
   }
 
   /** What was typed here and not sent is given up: the document is what the server has, and the session ends. */
@@ -900,10 +905,26 @@ export abstract class Session<T> {
     this.put(got.tr);
     if (lost !== null) void this.keepAgain();
   }
-  /** Texts with words that Ctrl Z couldn't put back, each to be a version of its own. */
+  /** Texts with words that Ctrl Z couldn't put back, each to be a version of its own, and this person is told. */
   protected keepAside(texts: string[]) {
-    for (const text of texts) this.keeping.push({ text });
-    void this.keepAgain();
+    this.beside.push(...texts);
+    this.unfit = {
+      said: "Ctrl Z couldn't put some words back.",
+      copy: " A version with them is kept.",
+      at: Date.now(),
+    };
+    void this.keepBeside();
+  }
+  private async keepBeside() {
+    if (this.besideNow || this.ended) return;
+    this.besideNow = true;
+    try {
+      while (this.beside.length && (await this.keep(undefined, this.beside[0]))) this.beside.shift();
+      if (this.beside.length) this.later(() => void this.keepBeside(), this.keepMs);
+    } finally {
+      this.besideNow = false;
+      this.after();
+    }
   }
   private hold(text: string) {
     this.keeping.push({ text });
