@@ -99,6 +99,8 @@ const DEBOUNCE_MS = 100;
 export const STEPS = 1000;
 /** How long it is said at least that something typed here can't be saved. */
 const TOLD_MS = 10_000;
+/** How long Ctrl S waits for a join before it says that one is on its way. */
+const JOIN_MS = 5000;
 /** How often an initial join may fail before the document is saved without live editing. */
 const REFUSALS = 8;
 
@@ -484,8 +486,16 @@ export abstract class Session<T> {
    */
   async save(): Promise<{ saved: boolean; movedOn?: boolean; why?: string }> {
     if (this.ended) return { saved: false };
-    if (!this.joined) await this.settle();
-    for (let i = 0; i < 5 && this.live.unconfirmed.length && !this.ended; i++) {
+    if (!this.joined) void this.settle();
+    let late: Promise<boolean> | undefined;
+    for (let sent = 0; ; sent++) {
+      // a join on its way, or a document being begun again, is this window's way back in: the answer waits for it
+      while ((this.settling || this.restarting) && !this.ended) {
+        const on: Promise<unknown> = this.settling ?? (this.restarting as Promise<boolean>);
+        late ??= this.wait(JOIN_MS).then(() => true);
+        if (await Promise.race([on.then(() => false), late])) return { saved: false, why: "The hub is joining again" };
+      }
+      if (sent >= 5 || !this.live.unconfirmed.length || this.ended) break;
       if (!this.wanted()) return { saved: false };
       await this.pump();
     }
