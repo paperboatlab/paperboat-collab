@@ -74,6 +74,8 @@ test("the undo of a move leaves the block where it is when its old place is gone
     const text = 'doc(paragraph("new"), paragraph("my last"), paragraph("theirs"))';
     assert.equal(String(state.doc), text);
     assert.ok(back());
+    assert.equal(String(state.doc), text, "the move has to stay, and this Ctrl Z ends there");
+    assert.ok(back());
     assert.equal(String(state.doc), text.replace("my ", ""), "the change before it is taken back");
     assert.ok(!back());
   }

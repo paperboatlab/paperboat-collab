@@ -13,7 +13,17 @@ import {
   Transform,
 } from "prosemirror-transform";
 import type { EditorProps, EditorView } from "prosemirror-view";
-import { around, asideMeta, type Branch, type Item, historyOf, ownHistory, puts, sameMap } from "./history.js";
+import {
+  around,
+  asideMeta,
+  type Branch,
+  type Item,
+  historyOf,
+  ownHistory,
+  puts,
+  sameMap,
+  stayedMeta,
+} from "./history.js";
 import { isMoved, markMoved, moveMeta, stepJSON } from "./moved.js";
 import { towards } from "./towards.js";
 import { mapRange, type Range } from "./presence.js";
@@ -1113,6 +1123,7 @@ export class RichTextSession extends Session<Transaction> {
     if (outside && this.state.doc !== was) for (const f of [...this.watched]) f(this.text);
     const aside = transactions.length ? (tr.getMeta(asideMeta) as Node[] | undefined) : undefined;
     if (aside) this.keepAside(aside.map((doc) => this.codec.serialize(doc)));
+    else if (transactions.length && tr.getMeta(stayedMeta)) this.tellStayed();
     this.after();
   }
   protected put(tr: Transaction) {

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { type Node, Schema } from "prosemirror-model";
 import { EditorState, TextSelection, type Transaction } from "prosemirror-state";
 import type { Step } from "prosemirror-transform";
-import { asideMeta, liveKey, livePlugin, ownHistory, receive, undo } from "@paperboatlab/collab/rich-text";
+import { asideMeta, liveKey, livePlugin, ownHistory, receive, stayedMeta, undo } from "@paperboatlab/collab/rich-text";
 
 export const schema = new Schema({
   nodes: {
@@ -44,6 +44,8 @@ export class Writer {
   lost = 0;
   /** What Ctrl Z put aside for versions, as it couldn't put words back. */
   readonly aside: Node[] = [];
+  /** How often Ctrl Z said that a change has to stay. */
+  stayed = 0;
   private readonly server: Server;
   constructor(server: Server, caret: number) {
     this.server = server;
@@ -58,6 +60,7 @@ export class Writer {
   private time = 0;
   readonly apply = (tr: Transaction) => {
     this.aside.push(...((tr.getMeta(asideMeta) as Node[] | undefined) ?? []));
+    if (tr.getMeta(stayedMeta)) this.stayed++;
     this.state = this.state.apply(tr.setTime(this.time));
   };
   rest() {

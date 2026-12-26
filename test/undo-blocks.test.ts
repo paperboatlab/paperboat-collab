@@ -16,7 +16,7 @@ const schema = new Schema({
     heading: { group: "block", content: "text*" },
     quote: { group: "block", content: "paragraph+" },
     bullet_list: { group: "block", content: "list_item+" },
-    list_item: { content: "paragraph+" },
+    list_item: { content: "paragraph+", attrs: { checked: { default: false } } },
     table: { group: "block", content: "table_row+" },
     table_row: { content: "table_cell+" },
     table_cell: { content: "paragraph+", isolating: true },
@@ -214,6 +214,82 @@ test("Ctrl Z leaves what stays in its place: another person's caret, bold and wh
   assert.equal(ada.aside.length, 0);
 });
 
+/** Ada moves `ntro one`, the item `milk` and the `e` of `eggs` by cut and paste, and Bob does `then` to the note. */
+function moved(then: (bob: Writer) => void, meanwhile?: (bob: Writer) => void) {
+  const item = (words: string) => nodes.list_item.create(null, paragraph(words)),
+    server = new Server(
+      nodes.doc.create(null, [
+        paragraph("intro one"),
+        nodes.bullet_list.create(null, [item("milk"), item("eggs"), item("bread")]),
+        paragraph("later"),
+      ]),
+    ),
+    ada = new Writer(server, 1),
+    bob = new Writer(server, 1);
+  const eggs = places(ada.state.doc).findIndex((p) => ada.state.doc.resolve(p).parent.textContent === "eggs");
+  ada.select(2, places(ada.state.doc)[eggs + 1]); // from `i|ntro` to `e|ggs`
+  const cut = ada.state.selection.content();
+  ada.apply(ada.state.tr.deleteSelection());
+  meanwhile?.(bob);
+  ada.send();
+  ada.rest();
+  ada.select(ada.state.doc.content.size - 6); // before `later`
+  ada.apply(ada.state.tr.replaceSelection(cut).setMeta("paste", true));
+  ada.send();
+  bob.read();
+  then(bob);
+  bob.send();
+  ada.read();
+  return { server, ada };
+}
+/** Bob ticks the last item, which Ada pasted. */
+const tick = (bob: Writer) => {
+  let at = 0;
+  bob.state.doc.descendants((node, pos) => {
+    if (node.type === nodes.list_item) at = pos;
+  });
+  bob.apply(bob.state.tr.setNodeMarkup(at, undefined, { checked: true }));
+};
+
+for (const [name, then] of [
+  [
+    "pressed Enter where they were cut and ticked them",
+    (bob: Writer) => {
+      bob.select(3); // after `ig`
+      bob.type("\n");
+      tick(bob);
+    },
+  ],
+  ["only ticked them", tick],
+] as const)
+  test(`words moved by cut and paste don't stand twice after Ctrl Z, when another person has ${name}`, () => {
+    const { server, ada } = moved(then),
+      before = String(server.doc);
+    // the paste has to stay, and so the cut does: its words are there by the paste
+    for (const press of [1, 2]) {
+      assert.ok(undo(ada.state, ada.apply));
+      ada.send();
+      assert.equal(String(server.doc), before);
+      assert.equal(ada.stayed, press);
+    }
+    assert.equal(ada.aside.length, 0);
+  });
+
+test("a move that has to stay keeps a version with another person's words that the cut took along", () => {
+  // Bob types before `milk` while Ada, who hasn't had it, cuts the line
+  const { server, ada } = moved(tick, (bob) => {
+      bob.select(places(bob.state.doc).find((p) => bob.state.doc.resolve(p).parent.textContent === "milk") as number);
+      bob.type("oat ");
+      bob.send();
+    }),
+    before = String(server.doc);
+  assert.doesNotMatch(before, /oat/);
+  for (const _press of [1, 2]) assert.ok(undo(ada.state, ada.apply));
+  ada.send();
+  assert.equal(String(server.doc), before);
+  assert.match(ada.aside.map(text).join(), /oat milk/);
+});
+
 test("Ctrl Z that can't put cut words back leaves the note and puts them aside for a version", () => {
   // Bob has made a list of the line that was left
   const { doc, ada } = cut((bob) => {
@@ -228,11 +304,11 @@ test("Ctrl Z that can't put cut words back leaves the note and puts them aside f
   assert.equal(text(ada.aside[0]), "alpha one\nbet\na two\ngamma");
 });
 
-test("a window asks its host to keep a version with the words Ctrl Z couldn't put back", async () => {
+/** A window on a shared note whose host makes no version until `host.keeps`, after a Ctrl Z that couldn't put words
+ *  back: somebody else has made a list of the line that was left of Ada's cut. */
+async function unmade() {
   const jobs: (() => void)[] = [],
-    versions: string[] = [];
-  let version = 0,
-    keeps = false;
+    host = { keeps: false, version: 0, versions: [] as string[], asked: [] as string[], recovery: [] as string[] };
   const client = new RichTextSession(
     {
       path: "note",
@@ -240,14 +316,16 @@ test("a window asks its host to keep a version with the words Ctrl Z couldn't pu
       text: "",
       connected: () => true,
       later: (job) => jobs.push(job),
+      unkept: (words) => host.recovery.push(words),
       async ask(route, body) {
+        host.asked.push(route);
         if (route === "keep") {
-          versions.push(String(body.text));
-          return { status: 200, body: { kept: keeps } };
+          host.versions.push(String(body.text));
+          return { status: 200, body: { kept: host.keeps } };
         }
-        if (route === "steps") version += (body.steps as unknown[]).length;
-        const joined = { session: "one", epoch: 1, version, text: "", saved: true };
-        return { status: 200, body: route === "join" ? joined : { kept: true, version } };
+        if (route === "steps") host.version += (body.steps as unknown[]).length;
+        const joined = { session: "one", epoch: 1, version: host.version, text: "", saved: true };
+        return { status: 200, body: route === "join" ? joined : { kept: true, version: host.version, saved: true } };
       },
     },
     {
@@ -269,34 +347,64 @@ test("a window asks its host to keep a version with the words Ctrl Z couldn't pu
   client.apply(client.state.tr.setSelection(TextSelection.create(client.state.doc, 4, 16)));
   client.apply(client.state.tr.deleteSelection());
   await tick();
-  // somebody else makes a list of the line that was left
   const theirs = new Transform(client.state.doc),
     line = client.state.doc.resolve(3).blockRange(),
     list = line && findWrapping(line, nodes.bullet_list);
   assert.ok(line && list);
   theirs.wrap(line, list);
-  const from = version + 1;
-  version += theirs.steps.length;
+  const from = host.version + 1;
+  host.version += theirs.steps.length;
   const steps = theirs.steps.map((step) => step.toJSON());
-  client.event({ type: "live-steps", path: "note", session: "one", epoch: 1, from, version, steps });
+  client.event({ type: "live-steps", path: "note", session: "one", epoch: 1, from, version: host.version, steps });
   await tick();
-  assert.deepEqual(versions, []);
+  assert.deepEqual(host.versions, []);
   undo(client.state, (tr) => client.apply(tr));
   await tick();
-  assert.equal(versions[0], "alpha one\nbet\na two\ngamma");
+  assert.equal(host.versions[0], "alpha one\nbet\na two\ngamma");
+  return { client, host, tick };
+}
+
+test("a window asks its host to keep a version with the words Ctrl Z couldn't put back", async (t) => {
+  const { client, host, tick } = await unmade();
   // no version can be made: what is typed still goes out, and the version is asked for again beside it
   assert.equal(client.status().why, "Ctrl Z couldn't put some words back.");
-  const before = version;
+  // long after it was first said
+  const now = Date.now;
+  t.mock.method(Date, "now", () => now() + 60_000);
+  const before = host.version;
   client.apply(client.state.tr.insertText("new ", 3));
   await tick();
   await tick();
-  assert.equal(version, before + 1);
-  assert.ok(versions.length > 1);
+  assert.equal(host.version, before + 1);
+  assert.ok(host.versions.length > 1);
   assert.equal(client.status().head, "not saved");
+  assert.equal(client.status().why, "Ctrl Z couldn't put some words back.");
   assert.ok(client.pending);
-  keeps = true;
+  host.keeps = true;
   await tick();
   await tick();
   assert.equal(client.status().why, "Ctrl Z couldn't put some words back. A version with them is kept.");
   assert.ok(!client.pending);
+});
+
+test("a window leaves the note while its host makes no such version, and the words stay with the page", async () => {
+  const { client, host, tick } = await unmade();
+  const left = client.part();
+  await tick();
+  await tick();
+  await left;
+  assert.ok(host.asked.includes("leave"));
+  assert.ok(!client.pending);
+  assert.deepEqual([...new Set(host.recovery)], [host.versions[0]]);
+  assert.equal(client.status().why, "Ctrl Z couldn't put some words back. Download a copy to keep it.");
+});
+
+test("a window that drops what it hasn't sent ends while its host makes no such version", async () => {
+  const { client, host, tick } = await unmade();
+  client.drop();
+  await tick();
+  await tick();
+  assert.ok(host.asked.includes("leave"));
+  assert.ok(!client.pending);
+  assert.deepEqual([...new Set(host.recovery)], [host.versions[0]]);
 });
