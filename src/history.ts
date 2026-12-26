@@ -8,7 +8,6 @@ import {
   type Command,
   type EditorState,
   Plugin,
-  PluginKey,
   Selection,
   type SelectionBookmark,
   type Transaction,
@@ -471,69 +470,10 @@ function withMissing(tr: Transform, missing: Missing[]): Node {
 
 /** A transaction's meta: a change that had to stay in the note, as Ctrl Z couldn't take it back. */
 export const stayedMeta = "paperboatStayed";
-/** The words such a change had put in, and how many changes of the history are older than it. */
-type Stayed = { words: string[]; below: number };
-const stayedKey = new PluginKey<Stayed[]>(stayedMeta);
-
-/** The words of `content` from `from` to `to`; a picture or a formula is one. */
-const wordsOf = (content: Fragment, from = 0, to = content.size): string[] =>
-  content
-    .textBetween(from, to, " ", (leaf) =>
-      Object.values(leaf.attrs)
-        .join()
-        .replace(/[^\p{L}\p{N}_]/gu, "_"),
-    )
-    .match(/[\p{L}\p{N}_]+/gu) ?? [];
-
-/** The words where the change from `end` on put something in, as they stand in `doc`: whole, so that a paste into the
- *  middle of a word has that word. */
-function putBy(branch: Branch, end: number, doc: Node): string[] {
-  const { length } = branch.items,
-    maps = branch.remapping(end, length),
-    words: string[] = [];
-  for (let i = end; i < length; i++) {
-    const step = branch.items.get(i).step?.map(maps.slice(i - end + 1));
-    const ranges =
-      step instanceof ReplaceStep
-        ? [[step.from, step.to]]
-        : step instanceof ReplaceAroundStep
-          ? [
-              [step.from, step.gapFrom],
-              [step.gapTo, step.to],
-            ]
-          : [];
-    for (let [from, to] of ranges) {
-      if (from >= to) continue;
-      while (isWord(charAt(doc, from - 1)) && isWord(charAt(doc, from))) from--;
-      while (isWord(charAt(doc, to - 1)) && isWord(charAt(doc, to))) to++;
-      words.push(...wordsOf(doc.content, from, to));
-    }
-  }
-  return words;
-}
-
-/** Whether taking back the change from `end` on would put in words that one of `newer`, which stayed, has in the note:
- *  they would stand twice. A move takes out what it puts back. */
-function twice(branch: Branch, end: number, doc: Node, newer: Stayed[]): boolean {
-  if (!newer.length) return false;
-  const there = new Set(wordsOf(doc.content)),
-    held = newer.flatMap((s) => s.words).filter((w) => there.has(w));
-  for (let i = end; held.length && i < branch.items.length; i++) {
-    const { step } = branch.items.get(i);
-    if (!(step instanceof ReplaceStep || step instanceof ReplaceAroundStep) || isMoved(step)) continue;
-    // a short one only as a word of its own: as part of one it is found anywhere
-    if (wordsOf(step.slice.content).some((w) => held.some((h) => (w.length > 2 ? h.includes(w) : h === w))))
-      return true;
-  }
-  return false;
-}
-
 /** The newest change of `branch` taken back, as prosemirror-history's popEvent does it when others' changes are kept.
  *  A change may put something back and take something away: a block moved goes back to its old place and leaves the new
- *  one. With nowhere to put it back, taking it away would lose it, so then all of the change stays. `newer`, when it is
- *  taken back and not done again: the changes made after it that stayed. It stays with them, rather than put their words
- *  in a second time, and `stays` has its words. */
-function pop(branch: Branch, state: EditorState, newer?: Stayed[]) {
+ *  one. With nowhere to put it back, taking it away would lose it, so then all of the change stays. */
+function pop(branch: Branch, state: EditorState) {
   const { items } = branch;
   const exact = isLive(state);
   let end = items.length;
@@ -549,9 +489,7 @@ function pop(branch: Branch, state: EditorState, newer?: Stayed[]) {
   let stays = false,
     refused = false,
     words = false;
-  const missing: Missing[] = [],
-    doubles = !!newer && twice(branch, end, state.doc, newer),
-    there = doubles ? wordsOf(state.doc.content) : [];
+  const missing: Missing[] = [];
   for (let i = items.length - 1; i >= end; i--) {
     const item = items.get(i);
     if (!item.step) {
@@ -563,7 +501,7 @@ function pop(branch: Branch, state: EditorState, newer?: Stayed[]) {
     const since = maps.slice(mapFrom),
       step = item.step.map(since),
       at = tr.steps.length,
-      done = doubles ? null : step && around(tr, step, item.step, since, exact),
+      done = step && around(tr, step, item.step, since, exact),
       slice = item.step instanceof ReplaceStep || item.step instanceof ReplaceAroundStep ? item.step.slice : null;
     if (isMoved(item.step)) tr.steps.slice(at).forEach(markMoved);
     words ||= !!slice && wordsIn(slice.content) > 0;
@@ -571,9 +509,7 @@ function pop(branch: Branch, state: EditorState, newer?: Stayed[]) {
     if (!done && puts(item.step)) {
       stays = true;
       const { from } = item.step as ReplaceStep | ReplaceAroundStep;
-      // one that would double words may hold others, which are nowhere in the note
-      if (slice && !(doubles && wordsOf(slice.content).every((w) => there.some((h) => h.includes(w)))))
-        missing.push({ slice, at: since.map(from, -1), after: tr.steps.length });
+      if (slice) missing.push({ slice, at: since.map(from, -1), after: tr.steps.length });
     }
     mapFrom--;
     done?.maps.forEach((map, n) => {
@@ -587,17 +523,11 @@ function pop(branch: Branch, state: EditorState, newer?: Stayed[]) {
   const left = (more: Item[]) => new branch.constructor(items.slice(0, end).append(more), branch.eventCount - 1);
   before.reverse();
   // one that nothing could be done of has to stay too
-  stays ||= doubles || (refused && !tr.docChanged);
+  stays ||= refused && !tr.docChanged;
   if (!stays) return { tr, selection, left: left(before.concat(after)) };
   // All of it stays in the note. Words it would have put back are kept in a version, as near to their places as can be.
   const aside = words && missing.length ? withMissing(tr, missing) : undefined;
-  return {
-    tr: state.tr,
-    selection: state.selection.getBookmark(),
-    left: left(before),
-    aside,
-    stays: newer && putBy(branch, end, state.doc),
-  };
+  return { tr: state.tr, selection: state.selection.getBookmark(), left: left(before), aside, stays };
 }
 
 /** Where a change stands: the end of its first one, as prosemirror-history has it. */
@@ -625,28 +555,21 @@ const command =
       const plain = isRedo ? plainRedo : plainUndo;
       return plain(state, (tr) => dispatch(moving(from, tr)), view);
     }
-    const stayed = isRedo ? undefined : (stayedKey.getState(state) ?? []),
-      popOne = (branch: Branch) =>
-        pop(
-          branch,
-          state,
-          stayed?.filter((s) => s.below >= branch.eventCount),
-        );
-    let popped = popOne(from);
+    let popped = pop(from, state);
     const aside = popped.aside ? [popped.aside] : [];
     // Nothing of it is left to take back: the one before it. A Ctrl Z ends at one that has to stay.
-    while (!popped.tr.docChanged && !popped.stays && popped.left.eventCount) {
-      popped = popOne(popped.left);
+    while (!popped.tr.docChanged && (isRedo || !popped.stays) && popped.left.eventCount) {
+      popped = pop(popped.left, state);
       if (popped.aside) aside.push(popped.aside);
     }
-    const { tr, left, selection, stays } = popped,
+    const { tr, left, selection } = popped,
       other = isRedo ? h.hist.done : h.hist.undone,
       added = tr.docChanged
         ? other.addTransform(tr, placeOf(state, tr).getBookmark(), h.plugin.spec.config, isLive(state))
         : other,
       historyState = new h.hist.constructor(isRedo ? added : left, isRedo ? left : added, null, 0, -1);
     if (aside.length) (tr as Transaction).setMeta(asideMeta, aside);
-    if (stays) (tr as Transaction).setMeta(stayedMeta, { words: stays, below: left.eventCount });
+    if (popped.stays && !isRedo) (tr as Transaction).setMeta(stayedMeta, true);
     dispatch(
       (tr.setSelection(selection.resolve(tr.doc)) as Transaction)
         .setMeta(h.key, { redo: isRedo, historyState })
@@ -692,18 +615,4 @@ export const ownHistory = (depth: number): Plugin[] => [
     },
   }),
   history({ depth }),
-  // what stayed, for the changes before it
-  new Plugin<Stayed[]>({
-    key: stayedKey,
-    state: {
-      init: () => [],
-      apply(tr, kept, _, state) {
-        const more = tr.getMeta(stayedMeta) as Stayed | undefined,
-          count = historyOf(state)?.hist.done.eventCount ?? 0;
-        if (!more && kept.every((s) => s.below <= count)) return kept;
-        const all = more ? [...kept, more] : kept;
-        return all.map((s) => ({ ...s, below: Math.min(s.below, count) })).filter((s) => s.below > 0);
-      },
-    },
-  }),
 ];

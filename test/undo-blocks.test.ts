@@ -215,7 +215,7 @@ test("Ctrl Z leaves what stays in its place: another person's caret, bold and wh
 });
 
 /** Ada moves `ntro one`, the item `milk` and the `e` of `eggs` by cut and paste, and Bob does `then` to the note. */
-function moved(then: (bob: Writer) => void, meanwhile?: (bob: Writer) => void) {
+function moved(then: (bob: Writer) => void) {
   const item = (words: string) => nodes.list_item.create(null, paragraph(words)),
     server = new Server(
       nodes.doc.create(null, [
@@ -230,7 +230,6 @@ function moved(then: (bob: Writer) => void, meanwhile?: (bob: Writer) => void) {
   ada.select(2, places(ada.state.doc)[eggs + 1]); // from `i|ntro` to `e|ggs`
   const cut = ada.state.selection.content();
   ada.apply(ada.state.tr.deleteSelection());
-  meanwhile?.(bob);
   ada.send();
   ada.rest();
   ada.select(ada.state.doc.content.size - 6); // before `later`
@@ -251,7 +250,7 @@ const tick = (bob: Writer) => {
   bob.apply(bob.state.tr.setNodeMarkup(at, undefined, { checked: true }));
 };
 
-for (const [name, then] of [
+for (const [name, then, back] of [
   [
     "pressed Enter where they were cut and ticked them",
     (bob: Writer) => {
@@ -259,36 +258,27 @@ for (const [name, then] of [
       bob.type("\n");
       tick(bob);
     },
+    'doc(paragraph("intro one"), bullet_list(list_item(paragraph("milk")), list_item(paragraph("eg"), paragraph("gs")), list_item(paragraph("bread"))), paragraph("ntro one"), bullet_list(list_item(paragraph("milk")), list_item(paragraph("elater"))))',
   ],
-  ["only ticked them", tick],
+  [
+    "only ticked them",
+    tick,
+    'doc(paragraph("intro one"), bullet_list(list_item(paragraph("milk")), list_item(paragraph("eggs")), list_item(paragraph("bread"))), paragraph("ntro one"), bullet_list(list_item(paragraph("milk")), list_item(paragraph("elater"))))',
+  ],
 ] as const)
-  test(`words moved by cut and paste don't stand twice after Ctrl Z, when another person has ${name}`, () => {
+  test(`after a move whose paste has to stay, Ctrl Z says so and the next one brings the cut back, when another person has ${name}`, () => {
     const { server, ada } = moved(then),
       before = String(server.doc);
-    // the paste has to stay, and so the cut does: its words are there by the paste
-    for (const press of [1, 2]) {
-      assert.ok(undo(ada.state, ada.apply));
-      ada.send();
-      assert.equal(String(server.doc), before);
-      assert.equal(ada.stayed, press);
-    }
-    assert.equal(ada.aside.length, 0);
+    assert.ok(undo(ada.state, ada.apply));
+    ada.send();
+    assert.equal(String(server.doc), before);
+    assert.equal(ada.stayed, 1);
+    assert.ok(undo(ada.state, ada.apply));
+    ada.send();
+    // the words stand twice, and none is lost
+    assert.equal(String(server.doc), back);
+    assert.equal(ada.stayed, 1);
   });
-
-test("a move that has to stay keeps a version with another person's words that the cut took along", () => {
-  // Bob types before `milk` while Ada, who hasn't had it, cuts the line
-  const { server, ada } = moved(tick, (bob) => {
-      bob.select(places(bob.state.doc).find((p) => bob.state.doc.resolve(p).parent.textContent === "milk") as number);
-      bob.type("oat ");
-      bob.send();
-    }),
-    before = String(server.doc);
-  assert.doesNotMatch(before, /oat/);
-  for (const _press of [1, 2]) assert.ok(undo(ada.state, ada.apply));
-  ada.send();
-  assert.equal(String(server.doc), before);
-  assert.match(ada.aside.map(text).join(), /oat milk/);
-});
 
 test("Ctrl Z that can't put cut words back leaves the note and puts them aside for a version", () => {
   // Bob has made a list of the line that was left
