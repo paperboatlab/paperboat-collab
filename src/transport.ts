@@ -179,6 +179,8 @@ export abstract class Session<T> {
   private catching = false;
   private restarting: Promise<boolean> | undefined;
   private refusals = 0;
+  /** A join that was refused waits to be asked again. */
+  private retrying = false;
   private closing: Promise<void> | undefined;
   /** The window shows another document: it leaves this one as soon as nothing waits here. */
   private parked = false;
@@ -739,7 +741,17 @@ export abstract class Session<T> {
       this.here = false;
       this.away();
     } else if (++this.refusals > REFUSALS) return this.stop("off");
-    this.later(() => void this.settle(), r.status >= 500 || r.status === 429 ? this.keepMs : this.slowMs);
+    // One retry waits at a time. Others ask to join too (the page's stream and its timer), and if each refusal began a
+    // retry of its own, they would pile up until one join followed the next.
+    if (this.retrying) return;
+    this.retrying = true;
+    this.later(
+      () => {
+        this.retrying = false;
+        void this.settle();
+      },
+      r.status >= 500 || r.status === 429 ? this.keepMs : this.slowMs,
+    );
   }
   private stop(how: "gone" | "off") {
     if (this.ended) return;
