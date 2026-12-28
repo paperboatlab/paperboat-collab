@@ -144,7 +144,12 @@ async function host(t: TestContext, text: string) {
     fs.renameSync(path.join(root, ".trash", entry, from), path.join(root, to));
     live.restored(entry, to);
   }
-  return { root, target, kept, cookies, signedIn, open, rename, trash, restore };
+  /** The host deletes an entry of the trash for good. */
+  function remove(entry: string) {
+    fs.rmSync(path.join(root, ".trash", entry), { recursive: true, force: true });
+    live.deleted(entry);
+  }
+  return { root, target, kept, cookies, signedIn, open, rename, trash, restore, remove };
 }
 async function until(done: () => boolean) {
   for (let i = 0; !done(); i++) {
@@ -341,9 +346,10 @@ test("a renamed folder takes the live copies of its files along", async (t) => {
 });
 
 /** A page's session on `file`, with the notices of its stream read; `asked` counts what it sends. */
-async function typing(t: TestContext, hub: Awaited<ReturnType<typeof host>>) {
+async function typing(t: TestContext, hub: Awaited<ReturnType<typeof host>>, deaf = false) {
   const page = await hub.open(hub.cookies[0]);
-  const asked: string[] = [];
+  const asked: string[] = [],
+    unkept: string[] = [];
   const client = new DocumentSession(
     {
       window: page.window,
@@ -354,12 +360,13 @@ async function typing(t: TestContext, hub: Awaited<ReturnType<typeof host>>) {
         asked.push(route);
         return page.request(route, body);
       },
+      unkept: (text) => unkept.push(text),
     },
     fileText,
   );
   let read = 0;
   const notices = setInterval(() => {
-    while (read < page.heard.length) client.event(page.heard[read++]);
+    while (!deaf && read < page.heard.length) client.event(page.heard[read++]);
   }, 10);
   t.after(() => {
     clearInterval(notices);
@@ -371,6 +378,7 @@ async function typing(t: TestContext, hub: Awaited<ReturnType<typeof host>>) {
     page,
     client,
     asked,
+    unkept,
     type: (words: string) =>
       client.edit(client.state.editor.update({ changes: { from: client.state.editor.doc.length, insert: words } })),
   };
@@ -443,6 +451,7 @@ test("a page with nothing unsent leaves a trashed file, and may come back to it"
   assert.equal(asked.length, left, "nothing more is asked once it has left");
   client.show();
   await until(() => asked.length > left && client.status().trash === "t1");
+  assert.equal(client.status().gone, false, "it is in the trash still, not gone");
   hub.restore("t1");
   await until(() => client.status().trash === undefined && client.status().head === "saved");
 });
@@ -478,4 +487,30 @@ test("a trashed folder takes the live copies of its files along, and gives them 
   hub.restore("t1", "box", "crate");
   const after = (await first.request("join", { path: `crate/${file}` })).body as Fields;
   assert.deepEqual([after.session, after.path], [base.session, `crate/${file}`]);
+});
+
+test("a file deleted from the trash is gone for its pages, which keep what was typed for a download", async (t) => {
+  for (const deaf of [false, true]) {
+    const hub = await host(t, "a = 1\n");
+    const { client, asked, unkept, type } = await typing(t, hub, deaf);
+    hub.trash("t1");
+    type("b = 2\n");
+    await until(() => client.status().trash === "t1");
+    hub.remove("t1");
+    await until(() => client.status().gone);
+    assert.equal(client.status().trash, undefined);
+    assert.deepEqual(unkept, ["a = 1\nb = 2\n"], `notice ${deaf ? "lost" : "heard"}`);
+    const left = asked.length;
+    await delay(1500);
+    assert.equal(asked.length, left, "it asks no more");
+  }
+});
+
+test("a page with nothing unsent hears that a trashed file is gone, and has nothing to keep", async (t) => {
+  const hub = await host(t, "a = 1\n");
+  const { client, unkept } = await typing(t, hub);
+  hub.trash("t1");
+  hub.remove("t1");
+  await until(() => client.status().gone);
+  assert.deepEqual(unkept, []);
 });

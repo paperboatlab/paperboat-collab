@@ -156,8 +156,6 @@ export function serveLive<M extends Member>(o: LiveHost<M>) {
         drop(c);
       } else if (c.path && !c.held) active.add(c.path);
     }
-    for (const gone of aside)
-      if (gone.doc.head().saved && ![...clients.values()].some((c) => c.held?.doc === gone.doc)) aside.delete(gone);
     for (const [path, doc] of documents) {
       if (!active.has(path)) {
         if (doc.head().saved) documents.delete(path);
@@ -293,7 +291,7 @@ export function serveLive<M extends Member>(o: LiveHost<M>) {
     },
 
     /** What went to the trash as `entry` is back, as `to`: its live copies go on there, with the windows on them, as after
-     *  `moved`. The app tells its pages. A copy that was all written and that no window stayed on is gone by then. */
+     *  `moved`. The app tells its pages. */
     restored(entry: string, to: string) {
       for (const gone of [...aside]) {
         if (gone.entry !== entry) continue;
@@ -306,6 +304,21 @@ export function serveLive<M extends Member>(o: LiveHost<M>) {
           c.held = undefined;
           c.was = gone.path;
           c.path = next;
+        }
+      }
+    },
+
+    /** What went to the trash as `entry` is deleted for good: its copies are let go, and the windows on them are told,
+     *  so that a page keeps what was typed in it for a download. */
+    deleted(entry: string) {
+      for (const gone of [...aside]) {
+        if (gone.entry !== entry) continue;
+        aside.delete(gone);
+        for (const c of clients.values()) {
+          if (c.held?.doc !== gone.doc) continue;
+          const event = { type: "live-gone", path: c.path, trash: entry };
+          if (!c.endpoint?.event(event)) write(c, event);
+          c.path = c.held = undefined;
         }
       }
     },
