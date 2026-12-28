@@ -384,6 +384,35 @@ async function typing(t: TestContext, hub: Awaited<ReturnType<typeof host>>, dea
   };
 }
 
+// A page hears of its file's new name from the app, and of the words by its socket or stream: in either order.
+for (const first of ["the words", "the new name"])
+  test(`a window gets what was typed as its file was renamed, when it hears ${first} first`, async (t) => {
+    const hub = await host(t, "a = 1\n");
+    const writer = await typing(t, hub),
+      reader = await typing(t, hub, true); // its notices are handed to it here
+    const came = () => reader.page.heard.some((e) => e.type === "live-steps");
+    const hear = () => {
+      for (const e of reader.page.heard.splice(0)) reader.client.event(e);
+    };
+    if (first === "the words") {
+      hub.rename();
+      writer.client.moved(renamed);
+    }
+    writer.type("b = 2\n");
+    await until(() => !writer.client.pending);
+    await until(came);
+    if (first === "the words") {
+      hear();
+      reader.client.moved(renamed);
+    } else {
+      hub.rename();
+      writer.client.moved(renamed);
+      reader.client.moved(renamed);
+      hear();
+    }
+    await until(() => reader.client.text === "a = 1\nb = 2\n");
+  });
+
 test("a file in the trash keeps its live copy: nothing is written, its name is free, and it goes on where it is restored", async (t) => {
   const hub = await host(t, "a = 1\n");
   const [first, peer] = await Promise.all(hub.cookies.map(hub.open));

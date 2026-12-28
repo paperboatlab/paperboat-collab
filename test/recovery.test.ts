@@ -575,7 +575,8 @@ for (const [name, editor] of Object.entries(editors)) {
     page.type("owner35;");
     await tick();
     assert.equal(page.client.pending, false);
-    assert.deepEqual(asked, ["join old", "steps new"]);
+    // joined again under the new name, for what may have been said of it while the names differed
+    assert.deepEqual(asked, ["join old", "join new", "steps new"]);
     // the file's write, said of the old name, is not this document's any more; of the new one it is
     page.client.event({ type: "live-saved", path: "old", epoch: 1, version });
     assert.equal(page.client.status().head, "saving");

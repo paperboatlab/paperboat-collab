@@ -349,7 +349,11 @@ export abstract class Session<T> {
   /** The document was renamed or moved: asked for, and heard of, under `path` from here on. The session stays, with
    *  what was typed here and its history; the server's side has it under that name too (OrderedSession.moved). */
   moved(path: string) {
+    if (path === this.name) return;
     this.name = path;
+    // The name and what is said of the document come by different channels, in either order: what was said under the
+    // other name was not taken, so the document is joined again for it.
+    if (this.joined || this.settling) this.again();
   }
 
   subscribe(f: (status: LiveStatus) => void) {
