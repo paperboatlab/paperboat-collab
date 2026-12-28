@@ -19,8 +19,8 @@ import { type CodeChange, follow, type Step } from "./code.js";
 import { DocumentSession } from "./document.js";
 import { bytes, LIMIT, UNFIT, unfit } from "./fit.js";
 import { type Break, type FileText, fileText, formatted, mapBreak, whole } from "./text.js";
-import type { Ask, LiveOptions, Session } from "./transport.js";
-import { SessionSocket } from "./websocket.js";
+import type { Ask, LiveOptions, LiveRoute, Session } from "./transport.js";
+import { type SessionConnection, SessionSocket } from "./websocket.js";
 
 const sizes = new WeakMap<Text, number>();
 /** The bytes of a text, each line break one. A change leaves most parts of a text as they are: those aren't counted
@@ -281,11 +281,53 @@ export function followView(session: FollowedSession, view: () => EditorView | nu
   };
 }
 
+/** The page's event stream, as an EventSource is one. */
+export type LiveStream = {
+  /** 0 connecting, 1 open, 2 closed. */
+  readonly readyState: number;
+  onopen: (() => void) | null;
+  onmessage: ((message: { data: string }) => void) | null;
+  onerror: (() => void) | null;
+  close(): void;
+};
+const OPEN = 1,
+  CLOSED = 2;
+
+/** How a page gets to the host's live routes. By default they are beside the page (`base`); a page whose own server
+ *  passes them on brings its own. */
+export type Reach = {
+  /** The event stream of the window `window`; `actor`: who is signed in. */
+  events(window: string, actor?: string): LiveStream;
+  /** A `POST` of a live route, answered as `fetch` answers. */
+  post(
+    route: LiveRoute,
+    body: Record<string, unknown>,
+    init: { keepalive?: boolean; signal: AbortSignal },
+  ): Promise<Pick<Response, "ok" | "status" | "json">>;
+  /** The window's WebSocket. */
+  socket(window: string): SessionConnection;
+};
+
+const beside = (base: string): Reach => ({
+  events: (window, actor) =>
+    new EventSource(`${base}events?${new URLSearchParams({ ...(actor && { actor }), window })}`) as LiveStream,
+  post: (route, body, init) =>
+    fetch(base + route, {
+      method: "POST",
+      body: JSON.stringify(body),
+      headers: { "content-type": "application/json" },
+      ...init,
+    }),
+  socket(window) {
+    const url = new URL(`${base}socket?window=${window}`, location.href);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    return new WebSocket(url);
+  },
+});
+
 export type ConnectOptions<S> = {
   /** The file, as the host names it. */
   path: string;
-  /** Where the live routes are, relative to the page: `live/`. */
-  base: string;
   /** Who is signed in; the host refuses the stream to another. */
   actor?: string;
   /** The host no longer answers this person: signed out, or the share was started again. What was typed stays here;
@@ -295,17 +337,25 @@ export type ConnectOptions<S> = {
   open?(options: LiveOptions, keep: (words: string | null | undefined) => void): S;
   /** An event of the host that isn't the session's; true when it was taken. */
   event?(event: Record<string, unknown>): boolean | undefined;
-};
+} & (
+  | {
+      /** Where the live routes are, relative to the page: `live/`. */
+      base: string;
+      reach?: undefined;
+    }
+  | { base?: undefined; reach: Reach }
+);
 
 export function connect<S extends Session<unknown> = FileTextSession>(options: ConnectOptions<S>) {
-  const { path, base, revoked } = options;
+  const { path, revoked } = options,
+    reach = options.reach === undefined ? beside(options.base) : options.reach;
   let actor = options.actor,
     closed = false,
     detached = false;
   const id = crypto.randomUUID();
-  const open = () => new EventSource(`${base}events?${new URLSearchParams({ ...(actor && { actor }), window: id })}`);
+  const open = () => reach.events(id, actor);
   let stream = open();
-  const online = () => stream.readyState === EventSource.OPEN;
+  const online = () => stream.readyState === OPEN;
   // Words that have no place in the file any more, for the page to offer as a download until the host keeps them.
   const recovery = new Set<string>();
   const listeners = new Set<() => void>();
@@ -323,13 +373,7 @@ export function connect<S extends Session<unknown> = FileTextSession>(options: C
   const fallback: Ask = async (route, body, keepalive) => {
     if (closed) throw new Error("Session closed");
     if (route === "keep" && typeof body.text === "string") remember(body.text);
-    const response = await fetch(base + route, {
-      method: "POST",
-      body: JSON.stringify(body),
-      headers: { "content-type": "application/json" },
-      keepalive,
-      signal: AbortSignal.timeout(15000),
-    });
+    const response = await reach.post(route, body, { keepalive, signal: AbortSignal.timeout(15000) });
     if (!closed && (response.status === 401 || response.status === 403)) revoked();
     const answer = await response.json();
     // the host has no stream for this window (it was started again): open one and ask later
@@ -348,18 +392,14 @@ export function connect<S extends Session<unknown> = FileTextSession>(options: C
   const socket = new SessionSocket({
     online,
     fallback,
-    connect: () => {
-      const url = new URL(`${base}socket?window=${id}`, location.href);
-      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-      return new WebSocket(url);
-    },
+    connect: () => reach.socket(id),
     onEvent: (e) => session.event(e),
     recover: () => session.again(),
   });
   const own: LiveOptions = { path, window: id, ask: socket.ask, connected: online, text: "", unkept: remember };
   const session = (options.open?.(own, remember) ?? new FileTextSession(own)) as S;
   function listen() {
-    stream.onmessage = (message: MessageEvent) => {
+    stream.onmessage = (message) => {
       const event = JSON.parse(message.data);
       if (event.type === "revoked") return revoked();
       if (!options.event?.(event)) session.event(event);
@@ -367,7 +407,7 @@ export function connect<S extends Session<unknown> = FileTextSession>(options: C
     stream.onerror = () => {
       session.away();
       socket.close();
-      if (stream.readyState === EventSource.CLOSED) revoked();
+      if (stream.readyState === CLOSED) revoked();
     };
     stream.onopen = () => session.again();
   }
@@ -378,7 +418,7 @@ export function connect<S extends Session<unknown> = FileTextSession>(options: C
     socket.close();
   }
   function reconnect() {
-    if (closed || stream.readyState !== EventSource.CLOSED || navigator.onLine === false) return;
+    if (closed || stream.readyState !== CLOSED || navigator.onLine === false) return;
     stream = open();
     listen();
   }

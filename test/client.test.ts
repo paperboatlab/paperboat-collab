@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { history, redo, undo } from "@codemirror/commands";
 import { ChangeSet, EditorState, type Transaction } from "@codemirror/state";
 import { EditorView, type ViewUpdate } from "@codemirror/view";
-import { type Connection, connect, fileTextHistory, followView } from "@paperboatlab/collab/client";
+import { type Connection, connect, fileTextHistory, followView, type Reach } from "@paperboatlab/collab/client";
 import { type LiveFile, liveFile } from "@paperboatlab/collab/file";
 import type { LiveRoute } from "@paperboatlab/collab/session";
 
@@ -37,8 +37,7 @@ function browser(t: TestContext, text: string) {
       keep: (copy) => !disk.full && !!disk.kept.push(copy),
       allowed: () => true,
       emit(event, except) {
-        for (const [id, stream] of streams)
-          if (id !== except) stream.onmessage?.({ data: JSON.stringify(event) } as MessageEvent);
+        for (const [id, stream] of streams) if (id !== except) stream.onmessage?.({ data: JSON.stringify(event) });
       },
     });
   };
@@ -47,9 +46,9 @@ function browser(t: TestContext, text: string) {
     static readonly OPEN = 1;
     static readonly CLOSED = 2;
     readyState = 0;
-    onmessage?: (e: MessageEvent) => void;
-    onerror?: () => void;
-    onopen?: () => void;
+    onmessage: ((e: { data: string }) => void) | null = null;
+    onerror: (() => void) | null = null;
+    onopen: (() => void) | null = null;
     private readonly id: string;
     constructor(url: string) {
       const query = new URL(url, "http://host/").searchParams;
@@ -116,12 +115,21 @@ function browser(t: TestContext, text: string) {
     disk,
     server,
     restart,
+    /** Closed before the globals are put back. */
+    pages,
     drop: () => {
       for (const stream of [...streams.values()]) stream.fail();
     },
     say(event: object) {
       for (const stream of streams.values()) stream.onmessage?.({ data: JSON.stringify(event) } as MessageEvent);
     },
+    /** The stream and the routes, for a page that brings its own way here. */
+    reach: {
+      events: (window: string, actor?: string) =>
+        new Stream(`events?${new URLSearchParams({ ...(actor && { actor }), window })}`),
+      post: (route: LiveRoute, body: Record<string, unknown>) => fetch(`live/${route}`, { body: JSON.stringify(body) }),
+      socket: () => new Socket() as unknown as ReturnType<Reach["socket"]>,
+    } satisfies Reach,
     async page(
       revoked: () => void = () => {},
       heard?: (event: Record<string, unknown>) => boolean | undefined,
@@ -190,6 +198,34 @@ test("two pages type into one file and both see it", async (t) => {
   editor(a).change(8, 8, "  Real x;\n");
   await until(() => b.session.text === "model A\n  Real x;\nend A;\n");
   assert.equal(host.disk.text, b.session.text);
+});
+
+test("a page whose own server passes the live routes on brings its own stream, routes and socket", async (t) => {
+  const host = browser(t, "model A\nend A;\n"),
+    used: string[] = [];
+  const reach: Reach = {
+    events(window, actor) {
+      used.push("events");
+      return host.reach.events(window, actor);
+    },
+    post(route, body) {
+      used.push(route);
+      return host.reach.post(route, body);
+    },
+    socket() {
+      used.push("socket");
+      return host.reach.socket();
+    },
+  };
+  // nothing is asked beside the page
+  const global = globalThis as unknown as Record<string, unknown>;
+  global.EventSource = global.WebSocket = global.fetch = undefined;
+  const page = connect({ path, reach, revoked: () => {} });
+  host.pages.push(page);
+  await until(() => page.session.status().joined);
+  editor(page).change(8, 8, "  Real x;\n");
+  await until(() => host.disk.text === "model A\n  Real x;\nend A;\n");
+  assert.deepEqual([...new Set(used)].sort(), ["events", "join", "socket", "steps"]);
 });
 
 test("a view follows a session of a page's own", () => {

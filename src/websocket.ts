@@ -297,7 +297,8 @@ export interface PresenceChannel {
   publish(data: Record<string, unknown>): boolean;
 }
 
-type SessionConnection = Pick<
+/** What a page's socket to the host has: a WebSocket's, as far as the session uses it. */
+export type SessionConnection = Pick<
   WebSocket,
   "addEventListener" | "removeEventListener" | "close" | "readyState" | "bufferedAmount" | "send"
 >;
