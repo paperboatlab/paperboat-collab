@@ -308,7 +308,9 @@ export type Reach = {
   socket(window: string): SessionConnection;
 };
 
-const beside = (base: string): Reach => ({
+/** The live routes beside the page, under `base`: what `connect` takes when given `base`, and what a page with a way of
+ *  its own for some of the three takes the others from. */
+export const reachBeside = (base: string): Reach => ({
   events: (window, actor) =>
     new EventSource(`${base}events?${new URLSearchParams({ ...(actor && { actor }), window })}`) as LiveStream,
   post: (route, body, init) =>
@@ -348,7 +350,7 @@ export type ConnectOptions<S> = {
 
 export function connect<S extends Session<unknown> = FileTextSession>(options: ConnectOptions<S>) {
   const { path, revoked } = options,
-    reach = options.reach === undefined ? beside(options.base) : options.reach;
+    reach = options.reach === undefined ? reachBeside(options.base) : options.reach;
   let actor = options.actor,
     closed = false,
     detached = false;
