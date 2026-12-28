@@ -66,6 +66,8 @@ export type LiveStatus = {
   gone: boolean;
   /** The workspace isn't shared (any more): the document is saved the way it always was. */
   off: boolean;
+  /** The file is in the trash, under the app's name for that: nothing of it is written until it is back. */
+  trash?: string;
 };
 
 export type LiveOptions = {
@@ -152,6 +154,8 @@ export abstract class Session<T> {
   private off = false;
   /** Why the server can't write the file, while it can't. */
   private held: string | undefined;
+  /** The trashing that has the file, by the last answer. */
+  private trash: string | undefined;
   /** New write requests, stream notices and authoritative joins supersede older HTTP receipts,
    * even when a retry writes the very same version. */
   private writeGeneration = 0;
@@ -250,7 +254,7 @@ export abstract class Session<T> {
       await this.leaving;
     }
   }
-  private async go() {
+  private async go(): Promise<void> {
     await this.settling; // a join on its way: this window's way into the document
     if (this.ended || !this.here) return;
     if (this.wanted()) await Promise.race([this.pump(), this.wait(this.slowMs)]);
@@ -262,12 +266,14 @@ export abstract class Session<T> {
       if (this.ended || !this.here || !this.parked) return;
       this.giveBeside();
     }
-    // words that couldn't be sent keep the window in the document until they are (after())
-    if (this.pending || this.held || this.restarting) return; // still need to hear when a failed write succeeds
+    // words that couldn't be sent keep the window in the document until they are (after()); in the trash no write is
+    // to be heard of
+    const trashed = this.trash !== undefined;
+    if (this.pending || (this.held && !trashed) || this.restarting) return; // still need to hear when a failed write succeeds
     const generation = ++this.writeGeneration,
       session = this.session,
       { epoch, version } = this.live,
-      flush = !this.sealed && version !== this.live.written;
+      flush = !this.sealed && !trashed && version !== this.live.written;
     try {
       const reply = await this.ask("leave", {
         window: this.window,
@@ -277,6 +283,8 @@ export abstract class Session<T> {
         ...(flush && { epoch, version }),
       });
       if (this.ended || this.live.epoch !== epoch || this.session !== session) return;
+      // it went to the trash: there is nothing to write first
+      if (flush && this.inTrash(reply)) return this.go();
       if (
         reply.status !== 200 ||
         (flush &&
@@ -359,7 +367,11 @@ export abstract class Session<T> {
     const head: Head =
       live.closed && live.unconfirmed.length
         ? "not sent"
-        : this.held || this.keeping.length || this.beside.length || this.displacing
+        : this.held ||
+            this.keeping.length ||
+            this.beside.length ||
+            this.displacing ||
+            (this.trash !== undefined && (live.unconfirmed.length || live.written !== live.version))
           ? "not saved"
           : !this.joined ||
               this.settling ||
@@ -378,6 +390,7 @@ export abstract class Session<T> {
       away: live.closed,
       gone: this.gone,
       off: this.off,
+      ...(this.trash !== undefined && { trash: this.trash }),
     };
   }
 
@@ -423,6 +436,8 @@ export abstract class Session<T> {
     // A restart can reuse epoch and version numbers. Only the join identifies the new session.
     if (this.settling || this.restarting) return void this.early.push(e);
     if (!this.here || (e.session !== undefined && e.session !== this.session)) return;
+    // only a copy that is read and written again speaks of itself
+    if (e.session !== undefined) this.trash = undefined;
     if ((e.type === "live-saved" || e.type === "live-held") && e.sequence !== undefined) {
       if (e.epoch !== this.live.epoch || typeof e.sequence !== "number" || e.sequence <= this.writeSequence) return;
       this.writeSequence = e.sequence;
@@ -498,7 +513,7 @@ export abstract class Session<T> {
    * server took what was typed up to the asking, and the text has changed since, so it isn't `saved`: the newer words
    * are still to be written. Neither: it isn't in the file, and `why` may say what stops it.
    */
-  async save(): Promise<{ saved: boolean; movedOn?: boolean; why?: string }> {
+  async save(): Promise<{ saved: boolean; movedOn?: boolean; why?: string; trash?: string }> {
     if (this.ended) return { saved: false };
     if (!this.joined) void this.settle();
     let late: Promise<boolean> | undefined;
@@ -512,6 +527,7 @@ export abstract class Session<T> {
       if (sent >= 5 || !this.live.unconfirmed.length || this.ended) break;
       if (!this.wanted()) return { saved: false };
       await this.pump();
+      if (this.trash !== undefined) return { saved: false, trash: this.trash };
     }
     if (this.ended || this.pending || this.settling || this.restarting) return { saved: false };
     const generation = ++this.writeGeneration,
@@ -523,6 +539,11 @@ export abstract class Session<T> {
     try {
       const r = await this.ask("save", { window: this.window, path: this.path, session, epoch, version });
       if (session !== this.session || this.live.epoch !== epoch || this.ended) return { saved: false };
+      if (this.inTrash(r)) {
+        this.after();
+        return { saved: false, trash: this.trash };
+      }
+      if (r.status === 200) this.trash = undefined;
       // the server's word for what was asked: that much is in the file, whatever has come since
       const wrote = r.status === 200 && r.body?.saved === true && matchesPosition({ session, epoch, version }, r.body);
       // 409: the server is past what was asked
@@ -572,8 +593,8 @@ export abstract class Session<T> {
           if (!this.joined && !this.parked) await this.settle();
           this.parked = true;
           await this.leave();
-          if (this.here || this.pending || this.held || this.restarting || this.live.version > this.live.written)
-            return;
+          const unwritten = this.trash === undefined && (this.held || this.live.version > this.live.written);
+          if (this.here || this.pending || this.restarting || unwritten) return;
         }
         this.giveBeside();
         this.ended = true;
@@ -654,7 +675,14 @@ export abstract class Session<T> {
     } catch {
       return this.away();
     }
+    if (this.inTrash(j)) {
+      // the server has this window on the copy that waits: it is asked till the file is back
+      this.here = true;
+      this.joinLater(this.slowMs);
+      return;
+    }
     if (j.status !== 200) return this.refused(j);
+    this.trash = undefined;
     this.refusals = 0;
     if (this.live.closed && this.connected()) this.set({ closed: false });
     const b = j.body ?? {},
@@ -741,17 +769,25 @@ export abstract class Session<T> {
       this.here = false;
       this.away();
     } else if (++this.refusals > REFUSALS) return this.stop("off");
-    // One retry waits at a time. Others ask to join too (the page's stream and its timer), and if each refusal began a
-    // retry of its own, they would pile up until one join followed the next.
+    this.joinLater(r.status >= 500 || r.status === 429 ? this.keepMs : this.slowMs);
+  }
+  /** One retry waits at a time. Others ask to join too (the page's stream and its timer), and if each refusal began a
+   *  retry of its own, they would pile up until one join followed the next. */
+  private joinLater(ms: number) {
     if (this.retrying) return;
     this.retrying = true;
-    this.later(
-      () => {
-        this.retrying = false;
-        void this.settle();
-      },
-      r.status >= 500 || r.status === 429 ? this.keepMs : this.slowMs,
-    );
+    this.later(() => {
+      this.retrying = false;
+      // a document that no longer shows, and has nothing to send, stays left
+      if (this.trash === undefined || !this.parked || this.pending) void this.settle();
+    }, ms);
+  }
+  /** Whether an answer says that the file is in the trash. */
+  private inTrash(r: Answer): boolean {
+    const entry = r.status === 409 ? r.body?.trash : undefined;
+    if (typeof entry !== "string") return false;
+    this.trash = entry;
+    return true;
   }
   private stop(how: "gone" | "off") {
     if (this.ended) return;
@@ -1047,7 +1083,8 @@ export abstract class Session<T> {
       l.why === s.why &&
       l.away === s.away &&
       l.gone === s.gone &&
-      l.off === s.off
+      l.off === s.off &&
+      l.trash === s.trash
     )
       return;
     this.last = s;
@@ -1121,6 +1158,7 @@ export abstract class Session<T> {
     this.sending = undefined;
     const b = r.body ?? {};
     if (r.status === 200) {
+      this.trash = undefined;
       // A reconnect may already have confirmed these steps from the log.
       if (this.live.version === live.version && this.live.epoch === live.epoch) {
         if (b.version !== live.version + mine.length || this.live.unconfirmed[0] !== sent.first) {
@@ -1141,6 +1179,12 @@ export abstract class Session<T> {
     // Any other answer is about this copy of the request alone. A browser sends a request again when the connection closes
     // before an answer comes, so the server may have taken an earlier copy: the batch is still in question.
     this.sending = sent;
+    // in the trash: asked far less often than a busy server, and nobody waits for it
+    if (this.inTrash(r)) {
+      this.tell();
+      await this.wait(this.slowMs);
+      return false;
+    }
     // a route is writing the workspace's files, or this window has sent more than a person could type: wait, then go on
     if ((r.status === 409 && b.busy) || r.status === 429) {
       await this.wait(r.status === 429 ? this.slowMs : this.busyMs);

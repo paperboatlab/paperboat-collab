@@ -134,7 +134,17 @@ async function host(t: TestContext, text: string) {
     fs.renameSync(path.join(root, from), path.join(root, to));
     live.moved(from, to);
   }
-  return { root, target, kept, cookies, signedIn, open, rename };
+  /** The host puts a file or folder in the trash as `entry`, and brings it back as `to`. */
+  function trash(entry: string, from = file) {
+    fs.mkdirSync(path.join(root, ".trash", entry), { recursive: true });
+    fs.renameSync(path.join(root, from), path.join(root, ".trash", entry, from));
+    live.trashed(from, entry);
+  }
+  function restore(entry: string, from = file, to = from) {
+    fs.renameSync(path.join(root, ".trash", entry, from), path.join(root, to));
+    live.restored(entry, to);
+  }
+  return { root, target, kept, cookies, signedIn, open, rename, trash, restore };
 }
 async function until(done: () => boolean) {
   for (let i = 0; !done(); i++) {
@@ -326,6 +336,146 @@ test("a renamed folder takes the live copies of its files along", async (t) => {
   fs.writeFileSync(path.join(hub.root, "box", file), "b = 2\n");
   const base = (await first.request("join", { path: `box/${file}` })).body as Fields;
   hub.rename("box", "crate");
+  const after = (await first.request("join", { path: `crate/${file}` })).body as Fields;
+  assert.deepEqual([after.session, after.path], [base.session, `crate/${file}`]);
+});
+
+/** A page's session on `file`, with the notices of its stream read; `asked` counts what it sends. */
+async function typing(t: TestContext, hub: Awaited<ReturnType<typeof host>>) {
+  const page = await hub.open(hub.cookies[0]);
+  const asked: string[] = [];
+  const client = new DocumentSession(
+    {
+      window: page.window,
+      path: file,
+      text: "",
+      connected: () => true,
+      ask: (route, body) => {
+        asked.push(route);
+        return page.request(route, body);
+      },
+    },
+    fileText,
+  );
+  let read = 0;
+  const notices = setInterval(() => {
+    while (read < page.heard.length) client.event(page.heard[read++]);
+  }, 10);
+  t.after(() => {
+    clearInterval(notices);
+    void client.close(true);
+  });
+  client.start();
+  await until(() => client.status().joined);
+  return {
+    page,
+    client,
+    asked,
+    type: (words: string) =>
+      client.edit(client.state.editor.update({ changes: { from: client.state.editor.doc.length, insert: words } })),
+  };
+}
+
+test("a file in the trash keeps its live copy: nothing is written, its name is free, and it goes on where it is restored", async (t) => {
+  const hub = await host(t, "a = 1\n");
+  const [first, peer] = await Promise.all(hub.cookies.map(hub.open));
+  const base = (await first.request("join")).body as Fields;
+  const step = { ...base, steps: [ChangeSet.of({ from: 0, insert: "# one\n" }, 6).toJSON()] };
+  hub.trash("t1");
+  const busy = [409, { busy: true, trash: "t1" }];
+  for (const route of ["join", "steps", "save"]) {
+    const answer = await first.request(route, step);
+    assert.deepEqual([answer.status, answer.body], busy, route);
+  }
+  assert.deepEqual((await first.request("keep", { ...step, text: "typed\n" })).body, { kept: true });
+  assert.ok(hub.kept.includes("typed\n"));
+  // somebody who opens the name waits for the file too, while there is none
+  const late = await peer.request("join");
+  assert.deepEqual([late.status, late.body], busy);
+  // and another file of that name is another document
+  fs.writeFileSync(hub.target, "other = 1\n");
+  const third = await hub.open(hub.cookies[1]);
+  const other = (await third.request("join")).body as Fields;
+  assert.equal(other.text, "other = 1\n");
+  assert.notEqual(other.session, base.session);
+  assert.deepEqual((await first.request("steps", step)).body, busy[1]);
+
+  hub.restore("t1", file, renamed);
+  const back = (await first.request("join", { path: renamed })).body as Fields;
+  assert.deepEqual([back.session, back.path], [base.session, renamed]);
+  assert.equal((await first.request("steps", { ...step, path: renamed })).status, 200);
+  assert.equal(fs.readFileSync(path.join(hub.root, renamed), "utf8"), "# one\na = 1\n");
+  assert.equal(fs.readFileSync(hub.target, "utf8"), "other = 1\n");
+  assert.equal(((await peer.request("join", { path: renamed })).body as Fields).session, base.session);
+});
+
+test("what is typed while a file is in the trash waits in the page, which asks seldom, and goes in once it is back", async (t) => {
+  const hub = await host(t, "a = 1\n");
+  const { client, asked, type } = await typing(t, hub);
+  hub.trash("t1");
+  type("b = 2\n");
+  await until(() => client.status().trash === "t1");
+  assert.equal(client.status().head, "not saved");
+  assert.equal(client.status().away, false);
+  const before = asked.length;
+  await delay(1500);
+  assert.ok(asked.length - before <= 2, `asked ${asked.length - before} times`);
+  assert.deepEqual(await client.save(), { saved: false, trash: "t1" });
+  // words with nowhere else to be keep the window on the file
+  await client.part();
+  assert.ok(client.pending);
+  client.show();
+
+  hub.restore("t1");
+  await until(() => client.status().head === "saved");
+  assert.equal(client.status().trash, undefined);
+  assert.equal(fs.readFileSync(hub.target, "utf8"), "a = 1\nb = 2\n");
+});
+
+test("a page with nothing unsent leaves a trashed file, and may come back to it", async (t) => {
+  const hub = await host(t, "a = 1\n");
+  const { client, asked } = await typing(t, hub);
+  hub.trash("t1");
+  assert.deepEqual(await client.save(), { saved: false, trash: "t1" });
+  await client.part();
+  const left = asked.length;
+  await delay(1500);
+  assert.equal(asked.length, left, "nothing more is asked once it has left");
+  client.show();
+  await until(() => asked.length > left && client.status().trash === "t1");
+  hub.restore("t1");
+  await until(() => client.status().trash === undefined && client.status().head === "saved");
+});
+
+test("a write that was refused is made where the file is after a move, or once it is back from the trash", async (t) => {
+  for (const way of ["moved", "restored"]) {
+    const hub = await host(t, "a = 1\n");
+    const { client, type } = await typing(t, hub);
+    fs.chmodSync(hub.target, 0o444);
+    type("b = 2\n");
+    await until(() => client.status().head === "not saved");
+    // kept as soon as the write failed: a copy set aside has nothing that only the host's memory holds
+    assert.ok(hub.kept.includes("a = 1\nb = 2\n"), way);
+    if (way === "restored") hub.trash("t1");
+    const at = way === "moved" ? hub.target : path.join(hub.root, ".trash", "t1", file);
+    fs.chmodSync(at, 0o644);
+    if (way === "moved") hub.rename();
+    else hub.restore("t1", file, renamed);
+    client.moved(renamed);
+    await until(() => client.status().head === "saved");
+    assert.equal(fs.readFileSync(path.join(hub.root, renamed), "utf8"), "a = 1\nb = 2\n", way);
+  }
+});
+
+test("a trashed folder takes the live copies of its files along, and gives them back", async (t) => {
+  const hub = await host(t, "a = 1\n");
+  const [first] = await Promise.all(hub.cookies.map(hub.open));
+  fs.mkdirSync(path.join(hub.root, "box"));
+  fs.writeFileSync(path.join(hub.root, "box", file), "b = 2\n");
+  const base = (await first.request("join", { path: `box/${file}` })).body as Fields;
+  hub.trash("t1", "box");
+  assert.equal((await first.request("join", { path: `box/${file}` })).body?.trash, "t1");
+  hub.restore("t1", "box", "crate");
   const after = (await first.request("join", { path: `crate/${file}` })).body as Fields;
   assert.deepEqual([after.session, after.path], [base.session, `crate/${file}`]);
 });
