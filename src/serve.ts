@@ -40,6 +40,8 @@ type Client<M> = {
   who: () => M | undefined;
   stream: ServerResponse;
   path?: string;
+  /** The name its file had before it was moved: what was sent before the window heard of that still says it. */
+  was?: string;
   socket?: Socket;
   endpoint?: WebSocketEndpoint;
 };
@@ -94,20 +96,22 @@ export function serveLive<M extends Member>(o: LiveHost<M>) {
     const who = c.who(),
       path = b.path;
     if (!who || typeof path !== "string" || !o.may(who, path) || b.window !== c.id) return { status: 403, body: null };
+    // asked before the window heard that its file moved: it asks again, under the new name
+    const early = () => (path === c.was ? { status: 409, body: { busy: true } } : undefined);
     let doc = documents.get(path);
     if (route === "join") {
       if (!doc) {
         try {
           doc = o.open(path, allowed, broadcast);
         } catch {
-          return { status: 404, body: null };
+          return early() ?? { status: 404, body: null };
         }
         documents.set(path, doc);
       }
       if (c.path !== path) relay.clear(c.id);
       c.path = path;
     }
-    if (!doc || c.path !== path) return { status: 409, body: null };
+    if (!doc || c.path !== path) return early() ?? { status: 409, body: null };
     const scope = { workspace: o.workspace, window: c.id, actor: who.session, document: path };
     const answer = doc.handle(scope, route, b);
     if (route === "leave" && answer.status === 200 && answer.body?.saved !== false) {
@@ -220,6 +224,25 @@ export function serveLive<M extends Member>(o: LiveHost<M>) {
           }
         });
       });
+    },
+
+    /** The app renamed or moved a file, on disk too: its live copy goes with it, and the windows on it are on it under
+     *  `to`, with what they typed and their history. The app tells its pages, whose sessions take the new name
+     *  (`Session.moved`); what one asks under the old name before that is answered as busy. */
+    moved(from: string, to: string) {
+      const doc = documents.get(from);
+      if (doc) {
+        // one that was asked for under the new name meanwhile has no window's words yet: the moved copy takes its place
+        doc.moved(to);
+        documents.delete(from);
+        documents.set(to, doc);
+      }
+      for (const c of clients.values()) {
+        if (c.path !== from) continue;
+        relay.clear(c.id);
+        c.path = to;
+        c.was = from;
+      }
     },
 
     /** An event of the app's own, to every window: what `event` gives for who is there, if anything. */

@@ -112,8 +112,11 @@ const textFile: FileFormat<FileText, CodeChange> = {
 export function liveFile<S = FileText, O = CodeChange>(o: LiveFileOptions & { format?: FileFormat<S, O> }) {
   const format = o.format ?? (textFile as unknown as FileFormat<S, O>);
   const { adapter } = format;
+  // where the file is: a rename or a move changes it (`moved`)
+  let path = o.path,
+    at = o.file;
   // the window a change from outside comes by; a page's window is a UUID
-  const disk: Scope = { workspace: o.workspace, document: o.path, window: "disk", actor: "disk" };
+  const disk: Scope = { workspace: o.workspace, document: path, window: "disk", actor: "disk" };
   const order = new OrderedSession<unknown>({
     workspace: o.workspace,
     document: o.path,
@@ -129,7 +132,7 @@ export function liveFile<S = FileText, O = CodeChange>(o: LiveFileOptions & { fo
     outside = raw;
   const typed = new Set<string>();
   const head = () => ({
-    path: o.path,
+    path,
     session: order.id,
     epoch: order.epoch,
     version: order.version,
@@ -226,8 +229,8 @@ export function liveFile<S = FileText, O = CodeChange>(o: LiveFileOptions & { fo
   function handle(scope: Scope, route: LiveRoute, b: Fields): Answer {
     if (!order.permits(scope)) return reply(403);
     if (route === "leave" && !b.flush) return reply(200);
-    if (o.file === undefined || holding || !/^(steps|save|leave)$/.test(route)) return answer(scope, route, b);
-    return held(o.file, (hold) => {
+    if (at === undefined || holding || !/^(steps|save|leave)$/.test(route)) return answer(scope, route, b);
+    return held(at, (hold) => {
       holding = hold;
       try {
         return answer(scope, route, b);
@@ -286,8 +289,16 @@ export function liveFile<S = FileText, O = CodeChange>(o: LiveFileOptions & { fo
     }
   }
 
+  /** The file was renamed or moved to `to`: this is its live copy, with its session, steps and history, as before. The
+   *  app's `read`, `write` and `keep` find it at its new place; `file` is where that is on disk, given `o.file`. */
+  function moved(to: string, file = at) {
+    order.moved(to);
+    path = disk.document = to;
+    at = file;
+  }
+
   const size = () => format.size(state),
     content = () => format.serialize(state);
-  return { order, handle, refresh, head, size, content };
+  return { order, handle, refresh, head, size, content, moved };
 }
 export type LiveFile = ReturnType<typeof liveFile>;
