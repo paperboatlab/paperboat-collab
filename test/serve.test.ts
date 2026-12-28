@@ -13,7 +13,8 @@ import { type Answer, DocumentSession, type LiveRoute } from "@paperboatlab/coll
 import { fileText } from "@paperboatlab/collab/text";
 import { WebSocket, WebSocketServer } from "ws";
 
-const file = "example.jl";
+const file = "example.jl",
+  renamed = "renamed.jl";
 type Fields = Record<string, unknown>;
 
 /** A folder with one file, served to whoever holds one of two sign-ins. */
@@ -30,20 +31,29 @@ async function host(t: TestContext, text: string) {
   };
   const live = serveLive<Member>({
     workspace: root,
-    may: (_who, asked) => asked === file,
-    open: (asked, allowed, emit) =>
-      liveFile({
+    may: (_who, asked) => [file, renamed, `box/${file}`, `crate/${file}`].includes(asked),
+    open: (asked, allowed, emit) => {
+      let at = path.join(root, asked);
+      const document = liveFile({
         workspace: root,
         path: asked,
-        read: () => fs.readFileSync(target, "utf8"),
+        read: () => fs.readFileSync(at, "utf8"),
         write(next, unchanged) {
           unchanged();
-          fs.writeFileSync(target, next);
+          fs.writeFileSync(at, next);
         },
         keep: (copy) => kept.push(copy) > 0,
         allowed,
         emit,
-      }),
+      });
+      return {
+        ...document,
+        moved(to: string) {
+          at = path.join(root, to);
+          document.moved(to);
+        },
+      };
+    },
     sockets: new WebSocketServer({ noServer: true }),
   });
   const asked = (req: http.IncomingMessage) => new URL(req.url ?? "/", "http://host");
@@ -70,7 +80,7 @@ async function host(t: TestContext, text: string) {
     live.close();
     server.close();
     server.closeAllConnections();
-    fs.chmodSync(target, 0o644);
+    if (fs.existsSync(target)) fs.chmodSync(target, 0o644);
     fs.rmSync(root, { recursive: true, force: true });
   });
 
@@ -108,7 +118,7 @@ async function host(t: TestContext, text: string) {
         const response = await fetch(url + route, {
           method: "POST",
           headers,
-          body: JSON.stringify({ ...body, path: file, window: as }),
+          body: JSON.stringify({ path: file, ...body, window: as }),
         });
         return { status: response.status, body: (await response.json()) as Fields };
       },
@@ -119,7 +129,12 @@ async function host(t: TestContext, text: string) {
       },
     };
   }
-  return { target, kept, cookies, signedIn, open };
+  /** The host renames a file or folder, on disk and in the live copies. */
+  function rename(from = file, to = renamed) {
+    fs.renameSync(path.join(root, from), path.join(root, to));
+    live.moved(from, to);
+  }
+  return { root, target, kept, cookies, signedIn, open, rename };
 }
 async function until(done: () => boolean) {
   for (let i = 0; !done(); i++) {
@@ -264,4 +279,53 @@ test("a caret sent over one window's socket reaches the other on the file, with 
   assert.equal(event.type, "live-presence");
   assert.equal(event.by, first.window);
   assert.equal(event.name, "Test");
+});
+
+test("a renamed file keeps its live copy: the same session, and what was typed goes into the new name", async (t) => {
+  const hub = await host(t, "a = 1\n");
+  const [first, peer] = await Promise.all(hub.cookies.map(hub.open));
+  const disk = () => fs.readFileSync(path.join(hub.root, renamed), "utf8");
+  const client = new DocumentSession(
+    {
+      window: first.window,
+      path: file,
+      text: "",
+      connected: () => true,
+      ask: (route, body) => first.request(route, body),
+    },
+    fileText,
+  );
+  client.start();
+  await until(() => client.status().joined);
+  const type = (words: string) =>
+    client.edit(client.state.editor.update({ changes: { from: client.state.editor.doc.length, insert: words } }));
+  type("b = 2\n");
+  await until(() => !client.pending);
+  const base = (await peer.request("join")).body as Fields;
+
+  hub.rename();
+  // sent before the window heard of the move: busy, not gone and not a new session
+  const late = await peer.request("steps", { ...base, steps: [] });
+  assert.deepEqual([late.status, late.body?.busy], [409, true]);
+  const rejoined = await peer.request("join");
+  assert.deepEqual([rejoined.status, rejoined.body?.busy], [409, true]);
+
+  client.moved(renamed);
+  type("c = 3\n");
+  await until(() => !client.pending);
+  assert.equal(disk(), "a = 1\nb = 2\nc = 3\n");
+  assert.ok(!fs.existsSync(hub.target));
+  const after = (await peer.request("join", { path: renamed })).body as Fields;
+  assert.deepEqual([after.session, after.epoch, after.path], [base.session, base.epoch, renamed]);
+});
+
+test("a renamed folder takes the live copies of its files along", async (t) => {
+  const hub = await host(t, "a = 1\n");
+  const [first] = await Promise.all(hub.cookies.map(hub.open));
+  fs.mkdirSync(path.join(hub.root, "box"));
+  fs.writeFileSync(path.join(hub.root, "box", file), "b = 2\n");
+  const base = (await first.request("join", { path: `box/${file}` })).body as Fields;
+  hub.rename("box", "crate");
+  const after = (await first.request("join", { path: `crate/${file}` })).body as Fields;
+  assert.deepEqual([after.session, after.path], [base.session, `crate/${file}`]);
 });

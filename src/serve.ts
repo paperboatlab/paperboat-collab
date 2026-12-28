@@ -40,6 +40,8 @@ type Client<M> = {
   who: () => M | undefined;
   stream: ServerResponse;
   path?: string;
+  /** The name its file had before it was moved: what was sent before the window heard of that still says it. */
+  was?: string;
   socket?: Socket;
   endpoint?: WebSocketEndpoint;
 };
@@ -94,20 +96,22 @@ export function serveLive<M extends Member>(o: LiveHost<M>) {
     const who = c.who(),
       path = b.path;
     if (!who || typeof path !== "string" || !o.may(who, path) || b.window !== c.id) return { status: 403, body: null };
+    // asked before the window heard that its file moved: it asks again, under the new name
+    const early = () => (path === c.was ? { status: 409, body: { busy: true } } : undefined);
     let doc = documents.get(path);
     if (route === "join") {
       if (!doc) {
         try {
           doc = o.open(path, allowed, broadcast);
         } catch {
-          return { status: 404, body: null };
+          return early() ?? { status: 404, body: null };
         }
         documents.set(path, doc);
       }
       if (c.path !== path) relay.clear(c.id);
       c.path = path;
     }
-    if (!doc || c.path !== path) return { status: 409, body: null };
+    if (!doc || c.path !== path) return early() ?? { status: 409, body: null };
     const scope = { workspace: o.workspace, window: c.id, actor: who.session, document: path };
     const answer = doc.handle(scope, route, b);
     if (route === "leave" && answer.status === 200 && answer.body?.saved !== false) {
@@ -220,6 +224,31 @@ export function serveLive<M extends Member>(o: LiveHost<M>) {
           }
         });
       });
+    },
+
+    /** The app renamed or moved a file or folder, on disk too: the live copy of each file that was at `from` goes with
+     *  it, and the windows on one are on it under its new name, with what they typed and their history. The app tells its
+     *  pages, whose sessions take that name (`Session.moved`); what one asks under the old name before is answered as
+     *  busy. */
+    moved(from: string, to: string) {
+      /** Where `path` is now, when it was `from` or in it. */
+      const now = (path: string) =>
+        path === from || path.startsWith(`${from}/`) ? to + path.slice(from.length) : undefined;
+      for (const [path, doc] of [...documents]) {
+        const next = now(path);
+        if (next === undefined) continue;
+        // one asked for under the new name meanwhile has no window's words yet: the moved copy takes its place
+        doc.moved(next);
+        documents.delete(path);
+        documents.set(next, doc);
+      }
+      for (const c of clients.values()) {
+        const next = c.path === undefined ? undefined : now(c.path);
+        if (next === undefined) continue;
+        relay.clear(c.id);
+        c.was = c.path;
+        c.path = next;
+      }
     },
 
     /** An event of the app's own, to every window: what `event` gives for who is there, if anything. */
