@@ -129,7 +129,8 @@ export function liveFile<S = FileText, O = CodeChange>(o: LiveFileOptions & { fo
     sequence = 0,
     holding: Hold | undefined, // while a request that may write is served
     // the file as it last came from outside, and the lines of the live text that weren't in it: those typed here
-    outside = raw;
+    outside = raw,
+    owed = false; // it was moved: what waited is still to be written, and its pages to hear how it stands
   const typed = new Set<string>();
   const head = () => ({
     path,
@@ -185,10 +186,34 @@ export function liveFile<S = FileText, O = CodeChange>(o: LiveFileOptions & { fo
     return now.some((line) => typed.has(line) && !will.has(line));
   }
 
+  /** Runs `work` with the file held, from reading it to writing it (./hold), where other programs write it too. */
+  function whileHeld<T>(work: () => T): T {
+    if (at === undefined || holding) return work();
+    return held(at, (hold) => {
+      holding = hold;
+      try {
+        return work();
+      } finally {
+        holding = undefined;
+      }
+    });
+  }
+
+  /** After a move: a write that failed is made where the file is now, and its pages hear how it stands. */
+  function settle() {
+    owed = false;
+    if (written !== order.version) return whileHeld(persist);
+    sequence++;
+    o.emit({ type: "live-saved", ...head() });
+  }
+
   /** Takes in what the file holds now. Throws when it can't be read, or what would be lost can't be kept. */
   function refresh() {
     const next = o.read();
-    if (next === raw) return;
+    if (next === raw) {
+      if (owed) settle();
+      return;
+    }
     // nothing typed leaves without a copy: neither a draft the file doesn't have, nor a line this change drops
     const dropped = drops(next);
     if ((written !== order.version || dropped) && !keep(adapter.write(state))) throw new Error("Recovery unavailable");
@@ -229,15 +254,8 @@ export function liveFile<S = FileText, O = CodeChange>(o: LiveFileOptions & { fo
   function handle(scope: Scope, route: LiveRoute, b: Fields): Answer {
     if (!order.permits(scope)) return reply(403);
     if (route === "leave" && !b.flush) return reply(200);
-    if (at === undefined || holding || !/^(steps|save|leave)$/.test(route)) return answer(scope, route, b);
-    return held(at, (hold) => {
-      holding = hold;
-      try {
-        return answer(scope, route, b);
-      } finally {
-        holding = undefined;
-      }
-    });
+    const act = () => answer(scope, route, b);
+    return /^(steps|save|leave)$/.test(route) ? whileHeld(act) : act();
   }
 
   function answer(scope: Scope, route: LiveRoute, b: Fields): Answer {
@@ -290,11 +308,13 @@ export function liveFile<S = FileText, O = CodeChange>(o: LiveFileOptions & { fo
   }
 
   /** The file was renamed or moved to `to`: this is its live copy, with its session, steps and history, as before. The
-   *  app's `read`, `write` and `keep` find it at its new place; `file` is where that is on disk, given `o.file`. */
+   *  app's `read`, `write` and `keep` find it at its new place; `file` is where that is on disk, given `o.file`. A write
+   *  that failed is made there at the next look (`refresh`). */
   function moved(to: string, file = at) {
     order.moved(to);
     path = disk.document = to;
     at = file;
+    owed = true;
   }
 
   const size = () => format.size(state),

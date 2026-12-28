@@ -42,6 +42,8 @@ type Client<M> = {
   path?: string;
   /** The name its file had before it was moved: what was sent before the window heard of that still says it. */
   was?: string;
+  /** Its file is in the trash: what the app calls that, and the live copy that waits there. */
+  held?: { entry: string; doc: LiveFile };
   socket?: Socket;
   endpoint?: WebSocketEndpoint;
 };
@@ -64,10 +66,17 @@ function refuse(res: ServerResponse, status: number) {
 export function serveLive<M extends Member>(o: LiveHost<M>) {
   const clients = new Map<string, Client<M>>();
   const documents = new Map<string, LiveFile>();
+  /** The live copies of files that are in the trash: `from` is the file or folder that went, `path` the file. */
+  const aside = new Set<{ entry: string; from: string; path: string; doc: LiveFile }>();
+  /** Whether `path` is the file or folder `of`, or in it. */
+  const within = (path: string, of: string) => path === of || path.startsWith(`${of}/`);
+  /** Where `path` is once `from` is `to`; nothing when it wasn't within `from`. */
+  const under = (path: string, from: string, to: string) =>
+    within(path, from) ? to + path.slice(from.length) : undefined;
   const write = (c: Client<M>, event: object) => c.stream.write(`data: ${JSON.stringify(event)}\n\n`);
   /** The person behind a window, while they may edit the file it is on. */
   const reads = (c: Client<M>, path: unknown) => {
-    if (c.path !== path || !c.path) return;
+    if (c.path !== path || !c.path || c.held) return;
     const who = c.who();
     return who && o.may(who, c.path) ? who : undefined;
   };
@@ -98,21 +107,37 @@ export function serveLive<M extends Member>(o: LiveHost<M>) {
     if (!who || typeof path !== "string" || !o.may(who, path) || b.window !== c.id) return { status: 403, body: null };
     // asked before the window heard that its file moved: it asks again, under the new name
     const early = () => (path === c.was ? { status: 409, body: { busy: true } } : undefined);
+    const scope = { workspace: o.workspace, window: c.id, actor: who.session, document: path };
+    // in the trash: nothing of the file is read or written, and the page keeps what it has and asks again
+    const waits = ({ entry, doc }: NonNullable<Client<M>["held"]>) => {
+      if (route === "keep") return doc.handle(scope, route, b);
+      if (route === "leave" && !b.flush) {
+        c.path = c.held = undefined;
+        return { status: 200, body: {} };
+      }
+      return { status: 409, body: { busy: true, trash: entry } };
+    };
+    if (c.held && c.path === path) return waits(c.held);
     let doc = documents.get(path);
     if (route === "join") {
       if (!doc) {
         try {
           doc = o.open(path, allowed, broadcast);
         } catch {
-          return early() ?? { status: 404, body: null };
+          const gone = [...aside].findLast((a) => a.path === path);
+          if (!gone) return early() ?? { status: 404, body: null };
+          relay.clear(c.id);
+          c.path = path;
+          c.held = gone;
+          return waits(gone);
         }
         documents.set(path, doc);
       }
       if (c.path !== path) relay.clear(c.id);
       c.path = path;
+      c.held = undefined;
     }
     if (!doc || c.path !== path) return early() ?? { status: 409, body: null };
-    const scope = { workspace: o.workspace, window: c.id, actor: who.session, document: path };
     const answer = doc.handle(scope, route, b);
     if (route === "leave" && answer.status === 200 && answer.body?.saved !== false) {
       relay.clear(c.id);
@@ -129,8 +154,10 @@ export function serveLive<M extends Member>(o: LiveHost<M>) {
       if (!who || (c.path && !o.may(who, c.path))) {
         write(c, { type: "revoked" });
         drop(c);
-      } else if (c.path) active.add(c.path);
+      } else if (c.path && !c.held) active.add(c.path);
     }
+    for (const gone of aside)
+      if (gone.doc.head().saved && ![...clients.values()].some((c) => c.held?.doc === gone.doc)) aside.delete(gone);
     for (const [path, doc] of documents) {
       if (!active.has(path)) {
         if (doc.head().saved) documents.delete(path);
@@ -184,7 +211,7 @@ export function serveLive<M extends Member>(o: LiveHost<M>) {
       return {
         who: c.who,
         path: c.path,
-        document: c.path ? documents.get(c.path) : undefined,
+        document: c.held?.doc ?? (c.path ? documents.get(c.path) : undefined),
         post: (route, body) => handle(c, route, body),
       };
     },
@@ -231,11 +258,8 @@ export function serveLive<M extends Member>(o: LiveHost<M>) {
      *  pages, whose sessions take that name (`Session.moved`); what one asks under the old name before is answered as
      *  busy. */
     moved(from: string, to: string) {
-      /** Where `path` is now, when it was `from` or in it. */
-      const now = (path: string) =>
-        path === from || path.startsWith(`${from}/`) ? to + path.slice(from.length) : undefined;
       for (const [path, doc] of [...documents]) {
-        const next = now(path);
+        const next = under(path, from, to);
         if (next === undefined) continue;
         // one asked for under the new name meanwhile has no window's words yet: the moved copy takes its place
         doc.moved(next);
@@ -243,11 +267,46 @@ export function serveLive<M extends Member>(o: LiveHost<M>) {
         documents.set(next, doc);
       }
       for (const c of clients.values()) {
-        const next = c.path === undefined ? undefined : now(c.path);
+        const next = c.path === undefined || c.held ? undefined : under(c.path, from, to);
         if (next === undefined) continue;
         relay.clear(c.id);
         c.was = c.path;
         c.path = next;
+      }
+    },
+
+    /** The app put the file or folder at `path` in the trash: `entry` is its name for that, no two alike. The live copy
+     *  of each file there waits with its text, history and what isn't written; nothing of it is read or written, and the
+     *  windows on it are answered as busy, with `trash: entry`. Its name is free for another file. The app tells its
+     *  pages. */
+    trashed(path: string, entry: string) {
+      for (const [file, doc] of [...documents]) {
+        if (!within(file, path)) continue;
+        documents.delete(file);
+        aside.add({ entry, from: path, path: file, doc });
+        for (const c of clients.values()) {
+          if (c.path !== file || c.held) continue;
+          relay.clear(c.id);
+          c.held = { entry, doc };
+        }
+      }
+    },
+
+    /** What went to the trash as `entry` is back, as `to`: its live copies go on there, with the windows on them, as after
+     *  `moved`. The app tells its pages. A copy that was all written and that no window stayed on is gone by then. */
+    restored(entry: string, to: string) {
+      for (const gone of [...aside]) {
+        if (gone.entry !== entry) continue;
+        aside.delete(gone);
+        const next = under(gone.path, gone.from, to) as string;
+        gone.doc.moved(next);
+        documents.set(next, gone.doc);
+        for (const c of clients.values()) {
+          if (c.held?.doc !== gone.doc) continue;
+          c.held = undefined;
+          c.was = gone.path;
+          c.path = next;
+        }
       }
     },
 

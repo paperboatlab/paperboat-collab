@@ -457,8 +457,8 @@ export function connect<S extends Session<unknown> = FileTextSession>(options: C
         !status.off &&
         !status.gone &&
         !session.pending &&
-        status.head === "saved" &&
-        (!status.why || status.why === why)
+        // a file in the trash has nothing to wait for: what was typed is with the host
+        (status.trash !== undefined || (status.head === "saved" && (!status.why || status.why === why)))
       ) {
         await session.close();
         return !closed;
