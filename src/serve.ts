@@ -226,22 +226,28 @@ export function serveLive<M extends Member>(o: LiveHost<M>) {
       });
     },
 
-    /** The app renamed or moved a file, on disk too: its live copy goes with it, and the windows on it are on it under
-     *  `to`, with what they typed and their history. The app tells its pages, whose sessions take the new name
-     *  (`Session.moved`); what one asks under the old name before that is answered as busy. */
+    /** The app renamed or moved a file or folder, on disk too: the live copy of each file that was at `from` goes with
+     *  it, and the windows on one are on it under its new name, with what they typed and their history. The app tells its
+     *  pages, whose sessions take that name (`Session.moved`); what one asks under the old name before is answered as
+     *  busy. */
     moved(from: string, to: string) {
-      const doc = documents.get(from);
-      if (doc) {
-        // one that was asked for under the new name meanwhile has no window's words yet: the moved copy takes its place
-        doc.moved(to);
-        documents.delete(from);
-        documents.set(to, doc);
+      /** Where `path` is now, when it was `from` or in it. */
+      const now = (path: string) =>
+        path === from || path.startsWith(`${from}/`) ? to + path.slice(from.length) : undefined;
+      for (const [path, doc] of [...documents]) {
+        const next = now(path);
+        if (next === undefined) continue;
+        // one asked for under the new name meanwhile has no window's words yet: the moved copy takes its place
+        doc.moved(next);
+        documents.delete(path);
+        documents.set(next, doc);
       }
       for (const c of clients.values()) {
-        if (c.path !== from) continue;
+        const next = c.path === undefined ? undefined : now(c.path);
+        if (next === undefined) continue;
         relay.clear(c.id);
-        c.path = to;
-        c.was = from;
+        c.was = c.path;
+        c.path = next;
       }
     },
 

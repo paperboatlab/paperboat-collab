@@ -31,7 +31,7 @@ async function host(t: TestContext, text: string) {
   };
   const live = serveLive<Member>({
     workspace: root,
-    may: (_who, asked) => asked === file || asked === renamed,
+    may: (_who, asked) => [file, renamed, `box/${file}`, `crate/${file}`].includes(asked),
     open: (asked, allowed, emit) => {
       let at = path.join(root, asked);
       const document = liveFile({
@@ -129,10 +129,10 @@ async function host(t: TestContext, text: string) {
       },
     };
   }
-  /** The host renames the file, on disk and in its live copy. */
-  function rename() {
-    fs.renameSync(target, path.join(root, renamed));
-    live.moved(file, renamed);
+  /** The host renames a file or folder, on disk and in the live copies. */
+  function rename(from = file, to = renamed) {
+    fs.renameSync(path.join(root, from), path.join(root, to));
+    live.moved(from, to);
   }
   return { root, target, kept, cookies, signedIn, open, rename };
 }
@@ -317,4 +317,15 @@ test("a renamed file keeps its live copy: the same session, and what was typed g
   assert.ok(!fs.existsSync(hub.target));
   const after = (await peer.request("join", { path: renamed })).body as Fields;
   assert.deepEqual([after.session, after.epoch, after.path], [base.session, base.epoch, renamed]);
+});
+
+test("a renamed folder takes the live copies of its files along", async (t) => {
+  const hub = await host(t, "a = 1\n");
+  const [first] = await Promise.all(hub.cookies.map(hub.open));
+  fs.mkdirSync(path.join(hub.root, "box"));
+  fs.writeFileSync(path.join(hub.root, "box", file), "b = 2\n");
+  const base = (await first.request("join", { path: `box/${file}` })).body as Fields;
+  hub.rename("box", "crate");
+  const after = (await first.request("join", { path: `crate/${file}` })).body as Fields;
+  assert.deepEqual([after.session, after.path], [base.session, `crate/${file}`]);
 });
