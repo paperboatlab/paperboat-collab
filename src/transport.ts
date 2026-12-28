@@ -467,7 +467,10 @@ export abstract class Session<T> {
       this.writeGeneration++;
       this.held = typeof e.why === "string" ? e.why : "held";
       this.after();
-    } else if (e.type === "live-gone") this.stop("gone");
+    } else if (e.type === "live-gone") {
+      if (typeof e.trash === "string" || this.trash !== undefined) this.lost();
+      else this.stop("gone");
+    }
   }
   private replay() {
     while (this.here && !this.settling && !this.restarting && this.early.length) {
@@ -681,6 +684,8 @@ export abstract class Session<T> {
       this.joinLater(this.slowMs);
       return;
     }
+    // it was in the trash and there is no such file now: deleted for good, though its notice never came
+    if (j.status === 404 && this.trash !== undefined) return this.lost();
     if (j.status !== 200) return this.refused(j);
     this.trash = undefined;
     this.refusals = 0;
@@ -781,6 +786,15 @@ export abstract class Session<T> {
       // a document that no longer shows, and has nothing to send, stays left
       if (this.trash === undefined || !this.parked || this.pending) void this.settle();
     }, ms);
+  }
+  /** The file was deleted from the trash: nothing of it comes back. Words typed here that no file has are the page's, for
+   *  a download. */
+  private lost() {
+    if (this.live.unconfirmed.length || this.live.written !== this.live.version) this.unkept?.(this.text);
+    for (const { text } of this.keeping.splice(0)) this.unkept?.(text);
+    for (const text of this.beside.splice(0)) this.unkept?.(text);
+    this.trash = undefined;
+    this.stop("gone");
   }
   /** Whether an answer says that the file is in the trash. */
   private inTrash(r: Answer): boolean {
