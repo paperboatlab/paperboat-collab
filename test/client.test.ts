@@ -200,6 +200,18 @@ test("two pages type into one file and both see it", async (t) => {
   assert.equal(host.disk.text, b.session.text);
 });
 
+test("a page over plain http at another address, which has no crypto.randomUUID, joins and types", async (t) => {
+  const host = browser(t, "model A\nend A;\n");
+  const { randomUUID } = crypto;
+  Object.defineProperty(crypto, "randomUUID", { configurable: true, value: undefined });
+  t.after(() => Object.defineProperty(crypto, "randomUUID", { configurable: true, value: randomUUID }));
+  const a = await host.page();
+  // a host takes a window by an id of this form (serve.ts)
+  assert.match(a.id, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+  editor(a).change(8, 8, "  Real x;\n");
+  await until(() => host.disk.text === "model A\n  Real x;\nend A;\n");
+});
+
 test("a page whose own server passes the live routes on brings its own stream, routes and socket", async (t) => {
   const host = browser(t, "model A\nend A;\n"),
     used: string[] = [];
