@@ -348,13 +348,23 @@ export type ConnectOptions<S> = {
   | { base?: undefined; reach: Reach }
 );
 
+/** A window's id, in the form of `crypto.randomUUID`, which a page over plain http at another address has not:
+ *  `getRandomValues` it has. */
+function windowId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = ((bytes[6] as number) & 0x0f) | 0x40;
+  bytes[8] = ((bytes[8] as number) & 0x3f) | 0x80;
+  const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 export function connect<S extends Session<unknown> = FileTextSession>(options: ConnectOptions<S>) {
   const { path, revoked } = options,
     reach = options.reach === undefined ? reachBeside(options.base) : options.reach;
   let actor = options.actor,
     closed = false,
     detached = false;
-  const id = crypto.randomUUID();
+  const id = windowId();
   const open = () => reach.events(id, actor);
   let stream = open();
   const online = () => stream.readyState === OPEN;
