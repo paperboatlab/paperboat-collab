@@ -30,7 +30,9 @@ test("the person's folders are told from a test's own", () => {
 
 test("a test run from a person's shell has folders of its own, and they go with it", () => {
   const module = JSON.stringify(new URL("./ownFolders.ts", import.meta.url).href);
-  const script = `import { folders, personal } from ${module}; console.log(JSON.stringify([folders, personal(process.env), process.env.PAPERBOAT_BACKENDS]))`;
+  // one that runs on, as the paperboatd a CLI starts does
+  const leave = `spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", folders.HOME + "/left"], { detached: true, stdio: "ignore" }).unref()`;
+  const script = `import { spawn } from "node:child_process"; import { folders, personal } from ${module}; ${leave}; console.log(JSON.stringify([folders, personal(process.env), process.env.PAPERBOAT_BACKENDS]))`;
   const env = { ...theirs, XDG_CONFIG_HOME: path.join(homedir, ".config") };
   const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env, encoding: "utf8" });
   const [given, left, backends] = JSON.parse(out) as [Record<string, string>, string[], string];
@@ -40,6 +42,8 @@ test("a test run from a person's shell has folders of its own, and they go with 
     assert.match(folder, /^\/tmp\/pb-test-/);
     assert.ok(!fs.existsSync(folder), `${folder} is left behind`);
   }
+  const running = execFileSync("ps", ["-axww", "-o", "args="], { encoding: "utf8" });
+  assert.ok(!running.includes(`${given.HOME}/left`), "what the test started still runs");
 });
 
 // what starts a server, a program or a browser, or holds a socket
