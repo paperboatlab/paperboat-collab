@@ -1,6 +1,7 @@
 // A page opens its event stream again while it joins, types and keeps words. The host drops a window from its file when
 // that window's stream ends or is replaced, which can be after it answered a join sent meanwhile. In every order of
 // requests, answers and streams, each page ends in the file and at "saved".
+import "./ownFolders.ts";
 import assert from "node:assert/strict";
 import type { ServerResponse } from "node:http";
 import test, { type TestContext } from "node:test";
