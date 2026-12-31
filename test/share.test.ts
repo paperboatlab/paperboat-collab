@@ -1,5 +1,6 @@
 // The door of a running share (share.ts): the host's app server finds it by the folder it works in and passes its page's
 // requests, stream and WebSocket on. With real sockets in a runtime folder of the test's own.
+import "./ownFolders.ts";
 import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
