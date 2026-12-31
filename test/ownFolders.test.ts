@@ -30,9 +30,9 @@ test("the person's folders are told from a test's own", () => {
 
 test("a test run from a person's shell has folders of its own, and they go with it", () => {
   const module = JSON.stringify(new URL("./ownFolders.ts", import.meta.url).href);
-  // one that runs on, as the paperboatd a CLI starts does
-  const leave = `spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", folders.HOME + "/left"], { detached: true, stdio: "ignore" }).unref()`;
-  const script = `import { spawn } from "node:child_process"; import { folders, personal } from ${module}; ${leave}; console.log(JSON.stringify([folders, personal(process.env), process.env.PAPERBOAT_BACKENDS]))`;
+  // ones that run on: a paperboatd that a CLI starts, and the pause process podman keeps, which names no folder
+  const leave = `const start = (name) => { const p = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", name], { detached: true, stdio: "ignore" }); p.unref(); return p; }; start(folders.HOME + "/left"); const tmp = folders.XDG_RUNTIME_DIR + "/libpod/tmp"; fs.mkdirSync(tmp, { recursive: true }); fs.writeFileSync(tmp + "/pause.pid", String(start("paused-${process.pid}").pid))`;
+  const script = `import { spawn } from "node:child_process"; import fs from "node:fs"; import { folders, personal } from ${module}; ${leave}; console.log(JSON.stringify([folders, personal(process.env), process.env.PAPERBOAT_BACKENDS]))`;
   const env = { ...theirs, XDG_CONFIG_HOME: path.join(homedir, ".config") };
   const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env, encoding: "utf8" });
   const [given, left, backends] = JSON.parse(out) as [Record<string, string>, string[], string];
@@ -44,6 +44,7 @@ test("a test run from a person's shell has folders of its own, and they go with 
   }
   const running = execFileSync("ps", ["-axww", "-o", "args="], { encoding: "utf8" });
   assert.ok(!running.includes(`${given.HOME}/left`), "what the test started still runs");
+  assert.ok(!running.includes(`paused-${process.pid}`), "the pause process still runs");
 });
 
 // what starts a server, a program or a browser, or holds a socket

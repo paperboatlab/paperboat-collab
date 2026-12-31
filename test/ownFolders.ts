@@ -68,25 +68,28 @@ export function assertOwnFolders(env: NodeJS.ProcessEnv) {
   );
 }
 
-/** The programs that name `run` in their command line, which is this run's alone. */
-function naming(run: string): number[] {
+/** What still runs of a run: the programs that name `run` in their command line, which is this run's alone, and the
+ *  pause process podman keeps for the run's runtime folder, which names nothing and has its number written there. */
+function running(run: string): number[] {
   const { stdout } = spawnSync("ps", ["-axww", "-o", "pid=,args="], { encoding: "utf8" });
+  const file = `${run}/run/libpod/tmp/pause.pid`;
+  const pause = fs.existsSync(file) ? Number(fs.readFileSync(file, "utf8")) : 0;
   return (stdout ?? "")
     .split("\n")
-    .filter((line) => line.includes(`${run}/`))
+    .filter((line) => line.includes(`${run}/`) || Number.parseInt(line, 10) === pause)
     .map((line) => Number.parseInt(line, 10));
 }
 
 /** Stops what a test's programs left running, a paperboatd above all, and waits a few seconds at most until it is gone:
  *  one that still ran would write the folder again. */
 function stop(run: string) {
-  for (const pid of naming(run))
+  for (const pid of running(run))
     try {
       process.kill(pid);
     } catch {
       // it ended by itself
     }
-  for (let i = 0; i < 100 && naming(run).length; i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  for (let i = 0; i < 100 && running(run).length; i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
 }
 
 const move = personal(process.env);
